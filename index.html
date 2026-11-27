@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Noteful Whiteboard - Phase 1</title>
+  <title>Noteful Whiteboard - Phase 3</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -153,6 +153,41 @@
             <span>Clear Page</span>
           </button>
         </div>
+
+        <div class="toolbar-divider" aria-hidden="true"></div>
+
+        <!-- Server & WebSocket Connection (Phase 3) -->
+        <div class="toolbar-group network-group" role="group" aria-label="Server connection">
+          <button type="button" id="connectionStatusBadge" class="connection-badge status-disconnected" title="Click to reconnect" aria-live="polite">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="connectionStatusText">Offline</span>
+          </button>
+
+          <label class="select-wrapper server-select-wrapper" title="Switch backend server endpoint">
+            <select id="serverTargetSelect" aria-label="Server environment">
+              <option value="local">Local</option>
+              <option value="render">Render</option>
+            </select>
+          </label>
+
+          <button type="button" id="serverSettingsBtn" class="icon-btn" title="Configure Render Server URL" aria-label="Configure Render Server URL" aria-expanded="false" aria-controls="serverPopover">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3"></circle>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div id="serverPopover" class="server-popover" hidden>
+        <form id="renderUrlForm" class="server-popover-form">
+          <label for="renderUrlInput" class="server-popover-label">Render Server URL</label>
+          <div class="server-popover-row">
+            <input type="url" id="renderUrlInput" placeholder="https://your-service.onrender.com" autocomplete="off" spellcheck="false" required>
+            <button type="submit" class="primary-mini-btn">Save &amp; Connect</button>
+          </div>
+          <p id="serverUrlHint" class="server-popover-hint">Free-tier Render services may take 30–50s to wake from sleep.</p>
+        </form>
       </div>
     </header>
 
@@ -161,6 +196,7 @@
     </main>
   </div>
 
+  <script src="https://cdn.socket.io/4.8.4/socket.io.min.js" crossorigin="anonymous"></script>
   <script src="app.js"></script>
 </body>
 </html>

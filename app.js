@@ -1,6 +1,6 @@
 /**
- * Real-Time Collaborative Whiteboard - Phase 1: Local Frontend (Continuous Multi-Page Notebook)
- * Focus: HTML5 Canvas, Pointer Events, Continuous Scroll Multi-Page State, Local Persistence & PDF Export.
+ * Real-Time Collaborative Whiteboard - Phase 3: WebSockets & Endpoint Switching
+ * Focus: HTML5 Canvas, Continuous Multi-Page Notebook, and Persistent Socket.io Connection.
  */
 
 // 1. DOM Elements
@@ -30,6 +30,15 @@ const openBtn = document.getElementById('openBtn');
 const openFileInput = document.getElementById('openFileInput');
 const exportPdfBtn = document.getElementById('exportPdfBtn');
 const clearBtn = document.getElementById('clearBtn');
+
+const connectionStatusBadge = document.getElementById('connectionStatusBadge');
+const connectionStatusText = document.getElementById('connectionStatusText');
+const serverTargetSelect = document.getElementById('serverTargetSelect');
+const serverSettingsBtn = document.getElementById('serverSettingsBtn');
+const serverPopover = document.getElementById('serverPopover');
+const renderUrlForm = document.getElementById('renderUrlForm');
+const renderUrlInput = document.getElementById('renderUrlInput');
+const serverUrlHint = document.getElementById('serverUrlHint');
 
 // 2. Constants & Notebook State
 const PAGE_DIMENSIONS = {
@@ -686,6 +695,218 @@ function clearCurrentPage() {
   // NOTE: In Phase 6, we will emit a 'clear' event for the current page to the server here.
 }
 
+// 8b. Phase 3: WebSocket Connection & Environment Switching
+const LOCAL_SERVER_URL = 'http://localhost:3000';
+const DEFAULT_RENDER_URL = ''; // Set your live Render URL here or configure it via the toolbar gear button.
+const STORAGE_KEYS = {
+  serverTarget: 'whiteboard.serverTarget',
+  renderUrl: 'whiteboard.renderUrl'
+};
+
+let socket = null;
+let serverTarget = 'local';
+let renderServerUrl = DEFAULT_RENDER_URL;
+let connectedClientsCount = 0;
+
+function readStorage(key, fallback = '') {
+  try {
+    return localStorage.getItem(key) || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeStorage(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage quota/privacy-mode errors; app still works in memory.
+  }
+}
+
+function normalizeServerUrl(rawUrl) {
+  const trimmed = (rawUrl || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '';
+    }
+    return parsed.origin;
+  } catch {
+    return '';
+  }
+}
+
+function getEndpointUrl(target) {
+  return target === 'render' ? renderServerUrl : LOCAL_SERVER_URL;
+}
+
+function setConnectionUiState(state, label, tooltip) {
+  if (connectionStatusBadge) {
+    connectionStatusBadge.classList.remove('status-connected', 'status-connecting', 'status-disconnected');
+    connectionStatusBadge.classList.add(`status-${state}`);
+    connectionStatusBadge.title = tooltip || label;
+  }
+  if (connectionStatusText) {
+    connectionStatusText.textContent = label;
+  }
+}
+
+function renderConnectedStatus(endpointUrl, socketId) {
+  const countSuffix = connectedClientsCount > 0 ? ` (${connectedClientsCount})` : '';
+  const clientsInfo = connectedClientsCount > 0 ? ` | Active clients: ${connectedClientsCount}` : '';
+  setConnectionUiState(
+    'connected',
+    `Live${countSuffix}`,
+    `Connected to ${endpointUrl} | Socket ID: ${socketId}${clientsInfo}`
+  );
+}
+
+function setServerPopoverOpen(isOpen) {
+  if (!serverPopover || !serverSettingsBtn) return;
+
+  serverPopover.hidden = !isOpen;
+  serverSettingsBtn.setAttribute('aria-expanded', String(isOpen));
+
+  if (isOpen && renderUrlInput) {
+    renderUrlInput.value = renderServerUrl;
+    renderUrlInput.focus();
+  }
+}
+
+function disconnectActiveSocket() {
+  if (!socket) return;
+  socket.removeAllListeners();
+  socket.disconnect();
+  socket = null;
+  connectedClientsCount = 0;
+}
+
+function connectToServer(target = serverTarget) {
+  serverTarget = target === 'render' ? 'render' : 'local';
+  writeStorage(STORAGE_KEYS.serverTarget, serverTarget);
+
+  if (serverTargetSelect && serverTargetSelect.value !== serverTarget) {
+    serverTargetSelect.value = serverTarget;
+  }
+
+  disconnectActiveSocket();
+
+  if (typeof io !== 'function') {
+    console.warn('[Socket.io] Client library not loaded; running in local-only mode.');
+    setConnectionUiState('disconnected', 'Offline', 'Socket.io client failed to load. Local drawing still works.');
+    return;
+  }
+
+  const endpointUrl = getEndpointUrl(serverTarget);
+  if (!endpointUrl) {
+    setConnectionUiState('disconnected', 'Needs URL', 'Set your Render server URL via the gear icon to connect.');
+    setServerPopoverOpen(true);
+    return;
+  }
+
+  setConnectionUiState(
+    'connecting',
+    serverTarget === 'render' ? 'Waking...' : 'Connecting...',
+    `Connecting to ${endpointUrl}`
+  );
+
+  // Use WebSocket first with polling fallback and 20s timeout for Render free-tier cold starts.
+  socket = io(endpointUrl, {
+    transports: ['websocket', 'polling'],
+    reconnection: true,
+    reconnectionAttempts: 5,
+    reconnectionDelay: 1500,
+    timeout: 20000
+  });
+
+  const activeSocket = socket;
+
+  activeSocket.on('connect', () => {
+    if (socket !== activeSocket) return;
+    console.log(`[Socket.io] Connected to ${endpointUrl} (socketId=${activeSocket.id})`);
+    renderConnectedStatus(endpointUrl, activeSocket.id);
+  });
+
+  activeSocket.on('server:welcome', (payload) => {
+    if (socket !== activeSocket) return;
+    console.log('[Socket.io] Server welcome:', payload);
+    if (typeof payload?.connectedClients === 'number') {
+      connectedClientsCount = payload.connectedClients;
+      renderConnectedStatus(endpointUrl, activeSocket.id);
+    }
+  });
+
+  activeSocket.on('server:clients', (payload) => {
+    if (socket !== activeSocket || !activeSocket.connected) return;
+    if (typeof payload?.count === 'number') {
+      connectedClientsCount = payload.count;
+      renderConnectedStatus(endpointUrl, activeSocket.id);
+    }
+  });
+
+  activeSocket.io.on('reconnect_attempt', (attempt) => {
+    if (socket !== activeSocket) return;
+    console.log(`[Socket.io] Reconnect attempt ${attempt} -> ${endpointUrl}`);
+    setConnectionUiState(
+      'connecting',
+      serverTarget === 'render' ? `Waking (${attempt})...` : `Retry (${attempt})...`,
+      `Retrying connection to ${endpointUrl} (attempt ${attempt})`
+    );
+  });
+
+  activeSocket.io.on('reconnect_failed', () => {
+    if (socket !== activeSocket) return;
+    setConnectionUiState(
+      'disconnected',
+      'Offline',
+      `Could not reach ${endpointUrl}. Click to retry.`
+    );
+  });
+
+  activeSocket.on('connect_error', (err) => {
+    if (socket !== activeSocket) return;
+    console.warn(`[Socket.io] Connection error (${endpointUrl}):`, err.message);
+    if (!activeSocket.active) {
+      setConnectionUiState(
+        'disconnected',
+        'Offline',
+        `Could not reach ${endpointUrl} (${err.message}). Click to retry.`
+      );
+    }
+  });
+
+  activeSocket.on('disconnect', (reason) => {
+    if (socket !== activeSocket) return;
+    connectedClientsCount = 0;
+    console.log(`[Socket.io] Disconnected from ${endpointUrl}: ${reason}`);
+    setConnectionUiState(
+      'disconnected',
+      'Offline',
+      `Disconnected (${reason}). Click to reconnect to ${endpointUrl}.`
+    );
+  });
+}
+
+function initWebSocketConnection() {
+  const savedRenderUrl = normalizeServerUrl(readStorage(STORAGE_KEYS.renderUrl, DEFAULT_RENDER_URL));
+  renderServerUrl = savedRenderUrl || normalizeServerUrl(DEFAULT_RENDER_URL);
+
+  const savedTarget = readStorage(STORAGE_KEYS.serverTarget, 'local');
+  serverTarget = savedTarget === 'render' ? 'render' : 'local';
+
+  if (serverTargetSelect) {
+    serverTargetSelect.value = serverTarget;
+  }
+  if (renderUrlInput) {
+    renderUrlInput.value = renderServerUrl;
+  }
+
+  connectToServer(serverTarget);
+}
+
 // 9. Event Listeners
 if (pagesViewport) {
   pagesViewport.addEventListener('scroll', handleViewportScroll, { passive: true });
@@ -786,9 +1007,68 @@ if (clearBtn) {
   clearBtn.addEventListener('click', clearCurrentPage);
 }
 
+if (serverTargetSelect) {
+  serverTargetSelect.addEventListener('change', (e) => {
+    setServerPopoverOpen(false);
+    connectToServer(e.target.value);
+  });
+}
+
+if (connectionStatusBadge) {
+  connectionStatusBadge.addEventListener('click', () => {
+    if (socket && socket.connected) {
+      // Re-verify or open Render URL config if desired; when offline/connecting, retry immediately.
+      return;
+    }
+    connectToServer(serverTarget);
+  });
+}
+
+if (serverSettingsBtn) {
+  serverSettingsBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const isCurrentlyHidden = serverPopover ? serverPopover.hidden : true;
+    setServerPopoverOpen(isCurrentlyHidden);
+  });
+}
+
+if (renderUrlForm) {
+  renderUrlForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const normalized = normalizeServerUrl(renderUrlInput ? renderUrlInput.value : '');
+    if (!normalized) {
+      if (serverUrlHint) {
+        serverUrlHint.textContent = 'Enter a valid http:// or https:// URL (e.g., https://your-service.onrender.com).';
+      }
+      return;
+    }
+
+    renderServerUrl = normalized;
+    writeStorage(STORAGE_KEYS.renderUrl, renderServerUrl);
+    if (serverUrlHint) {
+      serverUrlHint.textContent = 'Free-tier Render services may take 30–50s to wake from sleep.';
+    }
+    setServerPopoverOpen(false);
+    connectToServer('render');
+  });
+}
+
+document.addEventListener('click', (e) => {
+  if (!serverPopover || serverPopover.hidden) return;
+  if (serverPopover.contains(e.target) || serverSettingsBtn?.contains(e.target)) return;
+  setServerPopoverOpen(false);
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && serverPopover && !serverPopover.hidden) {
+    setServerPopoverOpen(false);
+  }
+});
+
 // 10. Initialize App State
 renderAllPages();
 setTool('pen');
 applyPaperStyle(paperStyle);
 syncColorButtons(currentColor);
 updateBrushPreview();
+initWebSocketConnection();
