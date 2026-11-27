@@ -43,9 +43,9 @@ The goal of this project is to build a browser-based **Real-Time Collaborative W
 * **Responsibilities:** Acting as a lightweight real-time event dispatcher. The server manages active client connections, receives stroke payloads from a drawing client, and broadcasts those payloads to all other connected clients.
 
 ### Repository & Deployment Pipeline
-* **Version Control:** GitHub. The backend lives in a dedicated GitHub repository (with the frontend either developed locally or maintained in a separate repository/folder).
-* **Cloud Hosting:** Render (Free Web Service tier), linked directly to the backend GitHub repository for continuous deployment on every push to `main`.
-* **Environment Switching:** The frontend should cleanly support toggling between a local development server endpoint (`localhost`) and the live Render public URL.
+* **Version Control:** GitHub (`https://github.com/Zenith5057/Collaborative_Notes_Project.git`, `main` branch). Uses a single repository layout with the Vanilla frontend (`index.html`, `style.css`, `app.js`) at the root and the Node.js/Express backend inside `server/`.
+* **Cloud Hosting:** Render (Free Web Service tier), linked to the `main` branch with **Root Directory** set to `server` for continuous deployment on every push to `main`.
+* **Environment Switching:** The frontend will cleanly support toggling between a local development server endpoint (`localhost`) and the live Render public URL (planned for Phase 3+).
 
 ---
 
@@ -56,10 +56,12 @@ Rather than transmitting heavy image files or full canvas snapshots, the applica
 1. **Input Capture:** Client A presses and drags across the canvas. The frontend captures segment coordinates (previous X/Y to current X/Y) along with active brush settings.
 2. **Event Emission:** Client A emits a drawing event payload to the Node.js server via Socket.io.
    * **Conceptual Stroke Payload Fields:**
+     * `pageId` — Target page identifier (added to support the multi-page notebook).
      * `x0`, `y0` — Starting coordinates of the stroke segment (ideally normalized as ratios of canvas width/height if supporting varied screen sizes).
      * `x1`, `y1` — Ending coordinates of the stroke segment.
      * `color` — Selected brush color string.
      * `size` — Selected brush stroke width.
+     * `isEraser` — Boolean indicating `destination-out` eraser mode vs. standard pen stroke.
 3. **Server Broadcast:** The Express/Socket.io server receives the payload and immediately broadcasts it to all *other* connected sockets (avoiding echoing the stroke back to Client A, who already rendered it locally).
 4. **Remote Rendering:** Client B receives the broadcast payload and programmatically draws the matching line segment onto its local canvas.
 5. **Global Actions:** Triggering a "Clear Board" action clears the local canvas and emits a `clear` event, which the server broadcasts to instruct all other connected clients to wipe their canvases.
@@ -68,14 +70,14 @@ Rather than transmitting heavy image files or full canvas snapshots, the applica
 
 ## 5. Phased Development Timeline (8 Weeks)
 
-| Phase | Timeline | Focus Area | Key Milestones |
-| :--- | :--- | :--- | :--- |
-| **Phase 1** | Weeks 1–2 | Local Frontend | Build HTML5 `<canvas>` and UI controls. Handle pointer events to draw smooth, continuous strokes locally with selectable colors and brush sizes. Ignore networking. |
-| **Phase 2** | Week 3 | Server & Cloud Setup | Initialize the Node.js/Express server, push to GitHub, and deploy a baseline Web Service to Render to validate the CI/CD pipeline early. |
-| **Phase 3** | Week 4 | WebSockets | Integrate Socket.io on both frontend and backend. Configure CORS and verify persistent client-server connections and connection logging. |
-| **Phase 4** | Week 5 | Emitting State | Package local stroke coordinates, color, and brush size into payloads and emit them continuously to the server during drawing events. |
-| **Phase 5** | Week 6 | Broadcasting State | Broadcast incoming stroke payloads from the server to other connected clients; render incoming remote strokes programmatically on the local canvas. |
-| **Phase 6** | Weeks 7–8 | Polish & Final Demo | Implement global "Clear Board," test across separate networks via Render for latency, address edge cases (e.g., resizing), and finalize documentation. |
+| Phase | Timeline | Focus Area | Status | Key Milestones |
+| :--- | :--- | :--- | :--- | :--- |
+| **Phase 1** | Weeks 1–2 | Local Frontend | **Done** | Build HTML5 `<canvas>` and UI controls. Handle pointer events to draw smooth, continuous strokes locally with selectable colors and brush sizes. Ignore networking. *(Expanded with Noteful-style multi-page scroll, eraser, orientation, JSON save/open, and PDF export.)* |
+| **Phase 2** | Week 3 | Server & Cloud Setup | **Done** | Initialize the Node.js/Express server (`server/`), push to GitHub, and deploy a baseline Web Service to Render to validate the CI/CD pipeline early. |
+| **Phase 3** | Week 4 | WebSockets | **Next** | Integrate Socket.io on both frontend and backend. Configure CORS and verify persistent client-server connections and connection logging. |
+| **Phase 4** | Week 5 | Emitting State | Pending | Package local stroke coordinates, color, brush size, `isEraser`, and page context into payloads and emit them continuously to the server during drawing events. |
+| **Phase 5** | Week 6 | Broadcasting State | Pending | Broadcast incoming stroke (and page) payloads from the server to other connected clients; render incoming remote strokes programmatically on the local canvas. |
+| **Phase 6** | Weeks 7–8 | Polish & Final Demo | Pending | Implement global "Clear Board," test across separate networks via Render for latency, address edge cases (e.g., resizing), and finalize documentation. |
 
 ---
 
@@ -83,3 +85,21 @@ Rather than transmitting heavy image files or full canvas snapshots, the applica
 When this blueprint is loaded, confirm with the user:
 1. Which **Phase (1–6)** they are currently working on.
 2. Whether they want conceptual guidance, architecture review, debugging help, or implementation assistance for that specific milestone.
+
+---
+
+## 7. Progress Log & Unplanned Alterations
+
+### Current Progress (as of 2026-11-27)
+* **Phase 1 Complete:** Implemented `index.html`, `style.css`, and `app.js` with full local drawing, toolbar UI, multi-page notebook support, and local export/import.
+* **Phase 2 Complete:** Initialized `server/` (`package.json`, `server.js`, `.gitignore`) with Express `^5.3.0`, dynamic `process.env.PORT || 3000`, `GET /`, and `GET /health`. Set up local Git (`main` branch), linked to `Zenith5057/Collaborative_Notes_Project`, and configured Render deployment (`Root Directory: server`).
+* **Up Next:** **Phase 3** — Integrate Socket.io on both `server/server.js` and the frontend, configure CORS for local + hosted clients, and add localhost/Render endpoint switching.
+
+### Unplanned Alterations Added Beyond Original MVP
+1. **Noteful-Style Multi-Page Continuous Scroll:** Replaced the single fixed `<canvas>` with a vertical scrollable stack (`#pagesViewport` / `#pagesStack`) of independent `.page-sheet` canvases (`page.strokes` vector history per page), with scroll-synced active page tracking and `+` / `-` / `<` / `>` page controls.
+2. **Per-Page Orientation Switching:** Added Portrait (`768×1024`) and Landscape (`1024×768`) toggling per page with lossless vector stroke replay (no stretching).
+3. **True Eraser & Paper Templates:** Added `Blank`, `Dot Grid`, and `Ruled` CSS paper backgrounds behind transparent page canvases, paired with a dedicated Eraser tool using `globalCompositeOperation = 'destination-out'` so erasing preserves paper patterns.
+4. **Single-Click Dot Fix & Pointer Capture:** Fixed Chromium's zero-length `lineTo` dot bug by drawing filled circles (`ctx.arc`) for point clicks, and added `setPointerCapture` for reliable stroke capture.
+5. **Local JSON Persistence & Multi-Page PDF Export:** Added `.json` notebook Save/Open (`whiteboard-notes.json`) for lossless editable persistence without a database, plus a zero-dependency pure-JS PDF 1.4 exporter (`exportAllPagesAsPdf()`) that bundles all pages (including mixed Portrait/Landscape sizes and paper templates) into a single `whiteboard-notes.pdf`.
+6. **Single-Repo Structure (`server/` Subdirectory):** Consolidated frontend (root) and backend (`server/`) into one GitHub repository (`Collaborative_Notes_Project`) instead of two separate repos, using Render's `Root Directory: server` setting.
+7. **Sync Implications for Phases 4–6:** Remote stroke broadcasting will need to include `isEraser` and `pageId` (plus optional `page:add`, `page:delete`, and `page:orientation` events if syncing multi-page notebooks across clients).
