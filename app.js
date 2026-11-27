@@ -1,0 +1,794 @@
+/**
+ * Real-Time Collaborative Whiteboard - Phase 1: Local Frontend (Continuous Multi-Page Notebook)
+ * Focus: HTML5 Canvas, Pointer Events, Continuous Scroll Multi-Page State, Local Persistence & PDF Export.
+ */
+
+// 1. DOM Elements
+const pagesViewport = document.getElementById('pagesViewport');
+const pagesStack = document.getElementById('pagesStack');
+
+const penToolBtn = document.getElementById('penToolBtn');
+const eraserToolBtn = document.getElementById('eraserToolBtn');
+
+const colorPicker = document.getElementById('colorPicker');
+const colorButtons = document.querySelectorAll('.color-btn');
+const brushSizeSlider = document.getElementById('brushSize');
+const brushSizeLabel = document.getElementById('brushSizeLabel');
+const sizePreviewDot = document.getElementById('sizePreviewDot');
+const paperStyleSelect = document.getElementById('paperStyleSelect');
+
+const prevPageBtn = document.getElementById('prevPageBtn');
+const pageIndicator = document.getElementById('pageIndicator');
+const nextPageBtn = document.getElementById('nextPageBtn');
+const addPageBtn = document.getElementById('addPageBtn');
+const deletePageBtn = document.getElementById('deletePageBtn');
+const orientationBtn = document.getElementById('orientationBtn');
+const orientationLabel = document.getElementById('orientationLabel');
+
+const saveBtn = document.getElementById('saveBtn');
+const openBtn = document.getElementById('openBtn');
+const openFileInput = document.getElementById('openFileInput');
+const exportPdfBtn = document.getElementById('exportPdfBtn');
+const clearBtn = document.getElementById('clearBtn');
+
+// 2. Constants & Notebook State
+const PAGE_DIMENSIONS = {
+  portrait: { width: 768, height: 1024 },
+  landscape: { width: 1024, height: 768 }
+};
+
+const VALID_PAPER_STYLES = ['blank', 'dots', 'ruled'];
+
+function generatePageId() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `page-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function createPage(orientation = 'portrait') {
+  return {
+    id: generatePageId(),
+    orientation: orientation === 'landscape' ? 'landscape' : 'portrait',
+    strokes: []
+  };
+}
+
+let pages = [createPage('portrait')];
+let pageCanvases = []; // Array of { sheet, canvas, ctx, footer }
+let currentPageIndex = 0;
+let paperStyle = paperStyleSelect && VALID_PAPER_STYLES.includes(paperStyleSelect.value)
+  ? paperStyleSelect.value
+  : 'blank';
+
+let currentTool = 'pen'; // 'pen' | 'eraser'
+let currentColor = colorPicker ? colorPicker.value : '#1e293b';
+let currentSize = brushSizeSlider ? parseInt(brushSizeSlider.value, 10) : 4;
+
+let isDrawing = false;
+let drawingPageIndex = 0;
+let activePointerId = null;
+let lastX = 0;
+let lastY = 0;
+
+let scrollRafId = null;
+let ignoreScrollUntil = 0;
+
+// 3. Coordinate Helper
+// Converts screen/client coordinates to the target canvas internal coordinate grid.
+function getCanvasCoordinates(event, targetCanvas) {
+  const rect = targetCanvas.getBoundingClientRect();
+  const scaleX = targetCanvas.width / rect.width;
+  const scaleY = targetCanvas.height / rect.height;
+
+  return {
+    x: (event.clientX - rect.left) * scaleX,
+    y: (event.clientY - rect.top) * scaleY
+  };
+}
+
+// 4. Drawing Core Function
+// Modularized so Phase 4/5 can reuse this exact function when rendering remote strokes.
+function drawLine(x0, y0, x1, y1, color, size, isEraser = false, targetCtx = null) {
+  const drawCtx = targetCtx || pageCanvases[currentPageIndex]?.ctx;
+  if (!drawCtx) return;
+
+  drawCtx.save();
+  // Set lineCap/lineJoin on every draw because resizing canvas resets context defaults
+  drawCtx.lineCap = 'round';
+  drawCtx.lineJoin = 'round';
+  drawCtx.globalCompositeOperation = isEraser ? 'destination-out' : 'source-over';
+
+  const strokeColor = isEraser ? '#000' : color;
+
+  // Fix single-click dot bug: zero-length lineTo renders nothing in Chromium
+  if (Math.hypot(x1 - x0, y1 - y0) < 0.01) {
+    drawCtx.fillStyle = strokeColor;
+    drawCtx.beginPath();
+    drawCtx.arc(x0, y0, size / 2, 0, Math.PI * 2);
+    drawCtx.fill();
+  } else {
+    drawCtx.strokeStyle = strokeColor;
+    drawCtx.lineWidth = size;
+    drawCtx.beginPath();
+    drawCtx.moveTo(x0, y0);
+    drawCtx.lineTo(x1, y1);
+    drawCtx.stroke();
+  }
+
+  drawCtx.restore();
+}
+
+// Draws locally on the specified page and records the segment.
+function recordAndDrawSegment(pageIndex, x0, y0, x1, y1, color, size, isEraser) {
+  const page = pages[pageIndex];
+  const entry = pageCanvases[pageIndex];
+  if (!page || !entry) return;
+
+  drawLine(x0, y0, x1, y1, color, size, isEraser, entry.ctx);
+
+  page.strokes.push({
+    x0,
+    y0,
+    x1,
+    y1,
+    color,
+    size,
+    isEraser
+  });
+
+  // NOTE: In Phase 4, we will emit this segment + page context to Socket.io here:
+  // emitDrawingSegment({ pageId: page.id, x0, y0, x1, y1, color, size, isEraser });
+}
+
+// 5. Tool & Visual Indicator Helpers
+function updateBrushPreview() {
+  if (brushSizeLabel) {
+    brushSizeLabel.textContent = `${currentSize}px`;
+  }
+  if (sizePreviewDot) {
+    sizePreviewDot.style.width = `${currentSize}px`;
+    sizePreviewDot.style.height = `${currentSize}px`;
+    sizePreviewDot.style.backgroundColor = currentTool === 'eraser' ? '#94a3b8' : currentColor;
+  }
+}
+
+function setTool(tool) {
+  currentTool = tool === 'eraser' ? 'eraser' : 'pen';
+
+  if (penToolBtn) {
+    penToolBtn.classList.toggle('active', currentTool === 'pen');
+    penToolBtn.setAttribute('aria-pressed', String(currentTool === 'pen'));
+  }
+  if (eraserToolBtn) {
+    eraserToolBtn.classList.toggle('active', currentTool === 'eraser');
+    eraserToolBtn.setAttribute('aria-pressed', String(currentTool === 'eraser'));
+  }
+
+  pageCanvases.forEach(({ canvas }) => {
+    canvas.classList.toggle('eraser-cursor', currentTool === 'eraser');
+  });
+
+  updateBrushPreview();
+}
+
+function applyPaperStyle(style) {
+  paperStyle = VALID_PAPER_STYLES.includes(style) ? style : 'blank';
+
+  pageCanvases.forEach(({ canvas }) => {
+    canvas.classList.remove('paper-blank', 'paper-dots', 'paper-ruled');
+    canvas.classList.add(`paper-${paperStyle}`);
+  });
+
+  if (paperStyleSelect && paperStyleSelect.value !== paperStyle) {
+    paperStyleSelect.value = paperStyle;
+  }
+}
+
+function syncColorButtons(selectedColor) {
+  const normalized = selectedColor.toLowerCase();
+  colorButtons.forEach((btn) => {
+    const btnColor = (btn.getAttribute('data-color') || '').toLowerCase();
+    btn.classList.toggle('active', btnColor === normalized);
+  });
+}
+
+// 6. Multi-Page Continuous Scroll & Orientation Management
+function updatePageControls() {
+  const currentPage = pages[currentPageIndex];
+  if (!currentPage) return;
+
+  if (pageIndicator) {
+    pageIndicator.textContent = `${currentPageIndex + 1} / ${pages.length}`;
+  }
+  if (prevPageBtn) {
+    prevPageBtn.disabled = currentPageIndex <= 0;
+  }
+  if (nextPageBtn) {
+    nextPageBtn.disabled = currentPageIndex >= pages.length - 1;
+  }
+  if (deletePageBtn) {
+    deletePageBtn.disabled = pages.length <= 1;
+  }
+  if (orientationLabel) {
+    orientationLabel.textContent = currentPage.orientation === 'landscape' ? 'Landscape' : 'Portrait';
+  }
+}
+
+function setActivePage(index) {
+  if (index < 0 || index >= pages.length) return;
+
+  currentPageIndex = index;
+  pageCanvases.forEach((entry, i) => {
+    entry.sheet.classList.toggle('active-page', i === currentPageIndex);
+  });
+  updatePageControls();
+}
+
+function replayPageStrokes(index) {
+  const page = pages[index];
+  const entry = pageCanvases[index];
+  if (!page || !entry) return;
+
+  const dims = PAGE_DIMENSIONS[page.orientation] || PAGE_DIMENSIONS.portrait;
+  if (entry.canvas.width !== dims.width) {
+    entry.canvas.width = dims.width;
+  }
+  if (entry.canvas.height !== dims.height) {
+    entry.canvas.height = dims.height;
+  }
+
+  entry.ctx.clearRect(0, 0, entry.canvas.width, entry.canvas.height);
+
+  for (const stroke of page.strokes) {
+    drawLine(
+      stroke.x0,
+      stroke.y0,
+      stroke.x1,
+      stroke.y1,
+      stroke.color,
+      stroke.size,
+      Boolean(stroke.isEraser),
+      entry.ctx
+    );
+  }
+}
+
+function attachCanvasPointerListeners(pageCanvas, pageIndex) {
+  pageCanvas.addEventListener('pointerdown', (e) => startDrawing(e, pageIndex, pageCanvas));
+  pageCanvas.addEventListener('pointermove', (e) => draw(e, pageIndex, pageCanvas));
+  pageCanvas.addEventListener('pointerup', (e) => stopDrawing(e, pageCanvas));
+  pageCanvas.addEventListener('pointercancel', (e) => stopDrawing(e, pageCanvas));
+}
+
+function renderAllPages() {
+  if (!pagesStack) return;
+
+  pagesStack.innerHTML = '';
+  pageCanvases = [];
+
+  pages.forEach((page, index) => {
+    const sheet = document.createElement('div');
+    sheet.className = 'page-sheet';
+    if (index === currentPageIndex) {
+      sheet.classList.add('active-page');
+    }
+    sheet.dataset.pageIndex = String(index);
+
+    const pageCanvas = document.createElement('canvas');
+    const dims = PAGE_DIMENSIONS[page.orientation] || PAGE_DIMENSIONS.portrait;
+    pageCanvas.width = dims.width;
+    pageCanvas.height = dims.height;
+    pageCanvas.className = `page-canvas paper-${paperStyle}`;
+    if (currentTool === 'eraser') {
+      pageCanvas.classList.add('eraser-cursor');
+    }
+    pageCanvas.dataset.pageIndex = String(index);
+
+    const pageCtx = pageCanvas.getContext('2d');
+
+    const footer = document.createElement('div');
+    footer.className = 'page-footer';
+    footer.textContent = `Page ${index + 1}`;
+
+    sheet.appendChild(pageCanvas);
+    sheet.appendChild(footer);
+    pagesStack.appendChild(sheet);
+
+    pageCanvases.push({
+      sheet,
+      canvas: pageCanvas,
+      ctx: pageCtx,
+      footer
+    });
+
+    attachCanvasPointerListeners(pageCanvas, index);
+    replayPageStrokes(index);
+  });
+
+  updatePageControls();
+}
+
+function scrollToPage(index, smooth = true) {
+  if (index < 0 || index >= pages.length) return;
+
+  setActivePage(index);
+  const entry = pageCanvases[index];
+  if (entry && entry.sheet) {
+    if (smooth) {
+      ignoreScrollUntil = performance.now() + 600;
+    }
+    entry.sheet.scrollIntoView({
+      behavior: smooth ? 'smooth' : 'auto',
+      block: 'start'
+    });
+  }
+}
+
+function addPage() {
+  const currentOrientation = pages[currentPageIndex]?.orientation || 'portrait';
+  const newPage = createPage(currentOrientation);
+  pages.push(newPage);
+  currentPageIndex = pages.length - 1;
+  // NOTE: In Phase 4/5, emit 'page:add' with newPage metadata to Socket.io here.
+  renderAllPages();
+  scrollToPage(currentPageIndex, true);
+}
+
+function deletePage() {
+  if (pages.length <= 1) {
+    pages[0].strokes = [];
+    replayPageStrokes(0);
+    updatePageControls();
+    return;
+  }
+
+  pages.splice(currentPageIndex, 1);
+  currentPageIndex = Math.min(currentPageIndex, pages.length - 1);
+  // NOTE: In Phase 4/5, emit 'page:delete' with deleted page ID to Socket.io here.
+  renderAllPages();
+  scrollToPage(currentPageIndex, false);
+}
+
+function toggleOrientation() {
+  const currentPage = pages[currentPageIndex];
+  if (!currentPage) return;
+
+  currentPage.orientation = currentPage.orientation === 'portrait' ? 'landscape' : 'portrait';
+  // NOTE: In Phase 4/5, emit 'page:orientation' to Socket.io here.
+  replayPageStrokes(currentPageIndex);
+  updatePageControls();
+}
+
+function handleViewportScroll() {
+  if (scrollRafId !== null) return;
+
+  scrollRafId = requestAnimationFrame(() => {
+    scrollRafId = null;
+
+    if (isDrawing || performance.now() < ignoreScrollUntil) return;
+    if (!pagesViewport || pageCanvases.length === 0) return;
+
+    const viewportRect = pagesViewport.getBoundingClientRect();
+    const viewportCenterY = viewportRect.top + viewportRect.height / 2;
+
+    let closestIndex = currentPageIndex;
+    let closestDistance = Infinity;
+
+    for (let i = 0; i < pageCanvases.length; i++) {
+      const sheetRect = pageCanvases[i].sheet.getBoundingClientRect();
+      const sheetCenterY = sheetRect.top + sheetRect.height / 2;
+      const distance = Math.abs(sheetCenterY - viewportCenterY);
+      if (distance < closestDistance) {
+        closestDistance = distance;
+        closestIndex = i;
+      }
+    }
+
+    if (closestIndex !== currentPageIndex) {
+      setActivePage(closestIndex);
+    }
+  });
+}
+
+// 7. Pointer Event Handlers (Handles Mouse, Pen, and Touch)
+function startDrawing(e, pageIndex, pageCanvas) {
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+  setActivePage(pageIndex);
+
+  isDrawing = true;
+  drawingPageIndex = pageIndex;
+  activePointerId = e.pointerId;
+
+  try {
+    pageCanvas.setPointerCapture(e.pointerId);
+  } catch (_) {
+    // Ignore if pointer capture is unsupported or pointer is no longer active
+  }
+
+  const { x, y } = getCanvasCoordinates(e, pageCanvas);
+  lastX = x;
+  lastY = y;
+
+  const isEraser = currentTool === 'eraser';
+  recordAndDrawSegment(drawingPageIndex, lastX, lastY, x, y, currentColor, currentSize, isEraser);
+}
+
+function draw(e, pageIndex, pageCanvas) {
+  if (!isDrawing || e.pointerId !== activePointerId || pageIndex !== drawingPageIndex) return;
+
+  const { x, y } = getCanvasCoordinates(e, pageCanvas);
+  const isEraser = currentTool === 'eraser';
+
+  recordAndDrawSegment(drawingPageIndex, lastX, lastY, x, y, currentColor, currentSize, isEraser);
+
+  lastX = x;
+  lastY = y;
+}
+
+function stopDrawing(e, pageCanvas) {
+  if (!isDrawing) return;
+  if (e && activePointerId !== null && e.pointerId !== activePointerId) return;
+
+  isDrawing = false;
+
+  if (e && e.pointerId !== undefined && pageCanvas) {
+    try {
+      if (pageCanvas.hasPointerCapture(e.pointerId)) {
+        pageCanvas.releasePointerCapture(e.pointerId);
+      }
+    } catch (_) {
+      // Ignore release errors if capture was already dropped
+    }
+  }
+
+  activePointerId = null;
+}
+
+// 8. Save, Open, Multi-Page PDF Export & Clear Actions
+function saveNotesToJson() {
+  const payload = {
+    version: 1,
+    paperStyle,
+    currentPageIndex,
+    pages
+  };
+
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'whiteboard-notes.json';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+function handleOpenFile(event) {
+  const file = event.target.files && event.target.files[0];
+  if (!file) return;
+
+  const reader = new FileReader();
+  reader.onload = () => {
+    try {
+      const data = JSON.parse(reader.result);
+
+      if (
+        !data ||
+        typeof data !== 'object' ||
+        !Array.isArray(data.pages) ||
+        data.pages.length === 0 ||
+        !data.pages.every((page) => page && Array.isArray(page.strokes))
+      ) {
+        throw new Error('Invalid notebook format');
+      }
+
+      pages = data.pages.map((page) => ({
+        id: typeof page.id === 'string' && page.id ? page.id : generatePageId(),
+        orientation: page.orientation === 'landscape' ? 'landscape' : 'portrait',
+        strokes: page.strokes
+          .filter(
+            (s) =>
+              s &&
+              typeof s.x0 === 'number' &&
+              typeof s.y0 === 'number' &&
+              typeof s.x1 === 'number' &&
+              typeof s.y1 === 'number' &&
+              typeof s.size === 'number'
+          )
+          .map((s) => ({
+            x0: s.x0,
+            y0: s.y0,
+            x1: s.x1,
+            y1: s.y1,
+            color: typeof s.color === 'string' ? s.color : '#1e293b',
+            size: s.size,
+            isEraser: Boolean(s.isEraser)
+          }))
+      }));
+
+      const targetIndex = Number.isInteger(data.currentPageIndex) ? data.currentPageIndex : 0;
+      currentPageIndex = Math.max(0, Math.min(targetIndex, pages.length - 1));
+
+      paperStyle = VALID_PAPER_STYLES.includes(data.paperStyle) ? data.paperStyle : 'blank';
+      if (paperStyleSelect) {
+        paperStyleSelect.value = paperStyle;
+      }
+
+      isDrawing = false;
+      activePointerId = null;
+      renderAllPages();
+      scrollToPage(currentPageIndex, false);
+    } catch (_) {
+      alert('Unable to open file. Please choose a valid whiteboard-notes.json file.');
+    }
+  };
+
+  reader.onerror = () => {
+    alert('Failed to read the selected file.');
+  };
+
+  reader.readAsText(file);
+}
+
+function drawPaperPattern(targetCtx, width, height, style) {
+  targetCtx.fillStyle = '#ffffff';
+  targetCtx.fillRect(0, 0, width, height);
+
+  if (style === 'dots') {
+    targetCtx.fillStyle = '#cbd5e1';
+    for (let y = 24; y < height; y += 24) {
+      for (let x = 24; x < width; x += 24) {
+        targetCtx.beginPath();
+        targetCtx.arc(x, y, 1.25, 0, Math.PI * 2);
+        targetCtx.fill();
+      }
+    }
+  } else if (style === 'ruled') {
+    targetCtx.fillStyle = '#e2e8f0';
+    for (let y = 31; y < height; y += 32) {
+      targetCtx.fillRect(0, y, width, 1);
+    }
+  }
+}
+
+function dataUrlToUint8Array(dataUrl) {
+  const base64 = dataUrl.split(',')[1];
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+// Zero-dependency pure-JS PDF 1.4 generator exporting all pages into whiteboard-notes.pdf.
+function exportAllPagesAsPdf() {
+  if (pageCanvases.length === 0) return;
+
+  const encoder = new TextEncoder();
+  const chunks = [];
+  let byteLength = 0;
+
+  function pushBytes(bytes) {
+    chunks.push(bytes);
+    byteLength += bytes.length;
+  }
+
+  function pushAscii(str) {
+    pushBytes(encoder.encode(str));
+  }
+
+  // Render each page with white background + paper pattern + ink into JPEG bytes
+  const renderedPages = pageCanvases.map(({ canvas: pageCanvas }) => {
+    const pxW = pageCanvas.width;
+    const pxH = pageCanvas.height;
+
+    const offscreen = document.createElement('canvas');
+    offscreen.width = pxW;
+    offscreen.height = pxH;
+
+    const offCtx = offscreen.getContext('2d');
+    drawPaperPattern(offCtx, pxW, pxH, paperStyle);
+    offCtx.drawImage(pageCanvas, 0, 0);
+
+    const jpegBytes = dataUrlToUint8Array(offscreen.toDataURL('image/jpeg', 0.92));
+    const ptW = +(pxW * 0.75).toFixed(2);
+    const ptH = +(pxH * 0.75).toFixed(2);
+
+    return { pxW, pxH, ptW, ptH, jpegBytes };
+  });
+
+  // PDF 1.4 Header + binary comment marker
+  pushAscii('%PDF-1.4\n');
+  pushBytes(new Uint8Array([0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a]));
+
+  const pageCount = renderedPages.length;
+  const totalObjects = 3 + pageCount * 3;
+  const offsets = new Array(totalObjects);
+  const kidRefs = renderedPages.map((_, i) => `${3 + i * 3} 0 R`).join(' ');
+
+  // Object 1: Catalog
+  offsets[1] = byteLength;
+  pushAscii('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+
+  // Object 2: Pages Tree
+  offsets[2] = byteLength;
+  pushAscii(`2 0 obj\n<< /Type /Pages /Kids [${kidRefs}] /Count ${pageCount} >>\nendobj\n`);
+
+  // Objects 3..N: Page, Content Stream, Image XObject per page
+  renderedPages.forEach((p, i) => {
+    const pageObjId = 3 + i * 3;
+    const contentObjId = 4 + i * 3;
+    const imageObjId = 5 + i * 3;
+
+    offsets[pageObjId] = byteLength;
+    pushAscii(
+      `${pageObjId} 0 obj\n` +
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${p.ptW} ${p.ptH}] ` +
+      `/Resources << /XObject << /Im0 ${imageObjId} 0 R >> >> /Contents ${contentObjId} 0 R >>\n` +
+      `endobj\n`
+    );
+
+    const contentStream = `q\n${p.ptW} 0 0 ${p.ptH} 0 0 cm\n/Im0 Do\nQ\n`;
+    const contentBytes = encoder.encode(contentStream);
+    offsets[contentObjId] = byteLength;
+    pushAscii(`${contentObjId} 0 obj\n<< /Length ${contentBytes.length} >>\nstream\n`);
+    pushBytes(contentBytes);
+    pushAscii('endstream\nendobj\n');
+
+    offsets[imageObjId] = byteLength;
+    pushAscii(
+      `${imageObjId} 0 obj\n` +
+      `<< /Type /XObject /Subtype /Image /Width ${p.pxW} /Height ${p.pxH} ` +
+      `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${p.jpegBytes.length} >>\n` +
+      `stream\n`
+    );
+    pushBytes(p.jpegBytes);
+    pushAscii('\nendstream\nendobj\n');
+  });
+
+  // Cross-reference table
+  const xrefOffset = byteLength;
+  pushAscii(`xref\n0 ${totalObjects}\n`);
+  pushAscii('0000000000 65535 f \n');
+  for (let objId = 1; objId < totalObjects; objId++) {
+    const paddedOffset = String(offsets[objId]).padStart(10, '0');
+    pushAscii(`${paddedOffset} 00000 n \n`);
+  }
+
+  // Trailer
+  pushAscii(
+    `trailer\n<< /Size ${totalObjects} /Root 1 0 R >>\n` +
+    `startxref\n${xrefOffset}\n%%EOF\n`
+  );
+
+  const pdfBlob = new Blob(chunks, { type: 'application/pdf' });
+  const url = URL.createObjectURL(pdfBlob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'whiteboard-notes.pdf';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+function clearCurrentPage() {
+  const page = pages[currentPageIndex];
+  const entry = pageCanvases[currentPageIndex];
+  if (!page || !entry) return;
+
+  page.strokes = [];
+  entry.ctx.clearRect(0, 0, entry.canvas.width, entry.canvas.height);
+  // NOTE: In Phase 6, we will emit a 'clear' event for the current page to the server here.
+}
+
+// 9. Event Listeners
+if (pagesViewport) {
+  pagesViewport.addEventListener('scroll', handleViewportScroll, { passive: true });
+  pagesViewport.addEventListener('scrollend', () => {
+    ignoreScrollUntil = 0;
+  });
+}
+
+if (penToolBtn) {
+  penToolBtn.addEventListener('click', () => setTool('pen'));
+}
+if (eraserToolBtn) {
+  eraserToolBtn.addEventListener('click', () => setTool('eraser'));
+}
+
+if (colorPicker) {
+  colorPicker.addEventListener('input', (e) => {
+    currentColor = e.target.value;
+    syncColorButtons(currentColor);
+    if (currentTool === 'eraser') {
+      setTool('pen');
+    } else {
+      updateBrushPreview();
+    }
+  });
+}
+
+colorButtons.forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const color = btn.getAttribute('data-color');
+    if (!color) return;
+
+    currentColor = color;
+    if (colorPicker) {
+      colorPicker.value = currentColor;
+    }
+    syncColorButtons(currentColor);
+
+    if (currentTool === 'eraser') {
+      setTool('pen');
+    } else {
+      updateBrushPreview();
+    }
+  });
+});
+
+if (brushSizeSlider) {
+  brushSizeSlider.addEventListener('input', (e) => {
+    currentSize = parseInt(e.target.value, 10);
+    updateBrushPreview();
+  });
+}
+
+if (paperStyleSelect) {
+  paperStyleSelect.addEventListener('change', (e) => {
+    applyPaperStyle(e.target.value);
+  });
+}
+
+if (prevPageBtn) {
+  prevPageBtn.addEventListener('click', () => {
+    if (currentPageIndex > 0) {
+      scrollToPage(currentPageIndex - 1, true);
+    }
+  });
+}
+if (nextPageBtn) {
+  nextPageBtn.addEventListener('click', () => {
+    if (currentPageIndex < pages.length - 1) {
+      scrollToPage(currentPageIndex + 1, true);
+    }
+  });
+}
+if (addPageBtn) {
+  addPageBtn.addEventListener('click', addPage);
+}
+if (deletePageBtn) {
+  deletePageBtn.addEventListener('click', deletePage);
+}
+if (orientationBtn) {
+  orientationBtn.addEventListener('click', toggleOrientation);
+}
+
+if (saveBtn) {
+  saveBtn.addEventListener('click', saveNotesToJson);
+}
+if (openBtn && openFileInput) {
+  openBtn.addEventListener('click', () => {
+    openFileInput.value = '';
+    openFileInput.click();
+  });
+  openFileInput.addEventListener('change', handleOpenFile);
+}
+if (exportPdfBtn) {
+  exportPdfBtn.addEventListener('click', exportAllPagesAsPdf);
+}
+if (clearBtn) {
+  clearBtn.addEventListener('click', clearCurrentPage);
+}
+
+// 10. Initialize App State
+renderAllPages();
+setTool('pen');
+applyPaperStyle(paperStyle);
+syncColorButtons(currentColor);
+updateBrushPreview();

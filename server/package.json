@@ -1,0 +1,16 @@
+{
+  "name": "whiteboard-server",
+  "version": "1.0.0",
+  "description": "Backend server for the Real-Time Collaborative Whiteboard (Phase 2 baseline)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "express": "^5.3.0"
+  }
+}
