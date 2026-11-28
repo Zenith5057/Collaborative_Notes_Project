@@ -74,10 +74,10 @@ Rather than transmitting heavy image files or full canvas snapshots, the applica
 | :--- | :--- | :--- | :--- | :--- |
 | **Phase 1** | Weeks 1–2 | Local Frontend | **Done** | Build HTML5 `<canvas>` and UI controls. Handle pointer events to draw smooth, continuous strokes locally with selectable colors and brush sizes. Ignore networking. *(Expanded with Noteful-style multi-page scroll, eraser, orientation, JSON save/open, and PDF export.)* |
 | **Phase 2** | Week 3 | Server & Cloud Setup | **Done** | Initialize the Node.js/Express server (`server/`), push to GitHub, and deploy a baseline Web Service to Render to validate the CI/CD pipeline early. |
-| **Phase 3** | Week 4 | WebSockets | **Next** | Integrate Socket.io on both frontend and backend. Configure CORS and verify persistent client-server connections and connection logging. |
-| **Phase 4** | Week 5 | Emitting State | Pending | Package local stroke coordinates, color, brush size, `isEraser`, and page context into payloads and emit them continuously to the server during drawing events. |
-| **Phase 5** | Week 6 | Broadcasting State | Pending | Broadcast incoming stroke (and page) payloads from the server to other connected clients; render incoming remote strokes programmatically on the local canvas. |
-| **Phase 6** | Weeks 7–8 | Polish & Final Demo | Pending | Implement global "Clear Board," test across separate networks via Render for latency, address edge cases (e.g., resizing), and finalize documentation. |
+| **Phase 3** | Week 4 | WebSockets | **Done** | Integrate Socket.io on both frontend and backend. Configure CORS and verify persistent client-server connections and connection logging. |
+| **Phase 4** | Week 5 | Emitting State | **Done** | Package local stroke coordinates, color, brush size, `isEraser`, and page context into payloads and emit them continuously to the server during drawing events. |
+| **Phase 5** | Week 6 | Broadcasting State | **Done** | Broadcast incoming stroke (and page) payloads from the server to other connected clients; render incoming remote strokes programmatically on the local canvas. |
+| **Phase 6** | Weeks 7–8 | Polish & Final Demo | **Done** | Implement global "Clear Board," room isolation (`?room=`), responsive canvas scaling without wiping coordinates, and finalize documentation ([README.md](README.md)). |
 
 ---
 
@@ -93,7 +93,10 @@ When this blueprint is loaded, confirm with the user:
 ### Current Progress (as of 2026-11-27)
 * **Phase 1 Complete:** Implemented `index.html`, `style.css`, and `app.js` with full local drawing, toolbar UI, multi-page notebook support, and local export/import.
 * **Phase 2 Complete:** Initialized `server/` (`package.json`, `server.js`, `.gitignore`) with Express `^5.3.0`, dynamic `process.env.PORT || 3000`, `GET /`, and `GET /health`. Set up local Git (`main` branch), linked to `Zenith5057/Collaborative_Notes_Project`, and configured Render deployment (`Root Directory: server`).
-* **Up Next:** **Phase 3** — Integrate Socket.io on both `server/server.js` and the frontend, configure CORS for local + hosted clients, and add localhost/Render endpoint switching.
+* **Phase 3 Complete:** Integrated Socket.io (`^4.8.4`) on `server/server.js` and `index.html` / `app.js`, configured CORS (`CORS_ORIGINS` env or `*`), and added `Local` / `Render` endpoint switching with cold-start handling.
+* **Phase 4 Complete:** Emitted validated `draw:segment`, `page:add`, `page:delete`, and `page:orientation` payloads from `app.js` to `server/server.js`.
+* **Phase 5 Complete:** Broadcast validated stroke and multi-page events (`socket.to(roomId).emit(...)`) and rendered remote strokes/pages live without echo loops.
+* **Phase 6 Complete:** Added global `clear` (`Clear Page` + `Clear All`), responsive canvas CSS scaling preserving internal coordinates, optional `?room=` room isolation with in-memory `board:sync` late-joiner history (10-room LRU eviction, 100,000 strokes/room cap), and `README.md` documentation (using split hosting: `server/` on Render Web Service + root static frontend).
 
 ### Unplanned Alterations Added Beyond Original MVP
 1. **Noteful-Style Multi-Page Continuous Scroll:** Replaced the single fixed `<canvas>` with a vertical scrollable stack (`#pagesViewport` / `#pagesStack`) of independent `.page-sheet` canvases (`page.strokes` vector history per page), with scroll-synced active page tracking and `+` / `-` / `<` / `>` page controls.

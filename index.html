@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Noteful Whiteboard - Phase 5</title>
+  <title>Noteful Whiteboard</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -144,13 +144,17 @@
             <span>Export PDF</span>
           </button>
 
-          <button type="button" id="clearBtn" class="danger-btn" title="Clear Current Page">
+          <button type="button" id="clearBtn" class="danger-btn" title="Clear Current Page Globally">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M3 6h18"></path>
               <path d="M8 6V4h8v2"></path>
               <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"></path>
             </svg>
             <span>Clear Page</span>
+          </button>
+
+          <button type="button" id="clearBoardBtn" class="danger-btn" title="Clear All Pages Globally">
+            <span>Clear All</span>
           </button>
         </div>
 
@@ -187,6 +191,18 @@
             <button type="submit" class="primary-mini-btn">Save &amp; Connect</button>
           </div>
           <p id="serverUrlHint" class="server-popover-hint">Free-tier Render services may take 30–50s to wake from sleep.</p>
+        </form>
+
+        <hr class="server-popover-divider">
+
+        <form id="roomForm" class="server-popover-form">
+          <label for="roomCodeInput" class="server-popover-label">Room Code (Optional)</label>
+          <div class="server-popover-row">
+            <input type="text" id="roomCodeInput" placeholder="main" maxlength="32" autocomplete="off" spellcheck="false">
+            <button type="submit" class="primary-mini-btn">Join</button>
+            <button type="button" id="copyRoomLinkBtn" class="secondary-mini-btn" title="Copy Shareable Room Link">Copy Link</button>
+          </div>
+          <p id="roomStatusHint" class="server-popover-hint">Active room: main</p>
         </form>
       </div>
     </header>

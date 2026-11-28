@@ -1,6 +1,6 @@
 /**
- * Real-Time Collaborative Whiteboard - Phase 5: Broadcasting & Remote Rendering
- * Focus: HTML5 Canvas, Continuous Multi-Page Notebook, Socket.io Emission & Remote Sync.
+ * Real-Time Collaborative Whiteboard - Phase 6: Global Clear, Rooms & Final Polish
+ * Focus: Synchronized Clear Actions, Responsive Canvas Scaling, Room Support, and Deployment Readiness.
  */
 
 // 1. DOM Elements
@@ -30,6 +30,7 @@ const openBtn = document.getElementById('openBtn');
 const openFileInput = document.getElementById('openFileInput');
 const exportPdfBtn = document.getElementById('exportPdfBtn');
 const clearBtn = document.getElementById('clearBtn');
+const clearBoardBtn = document.getElementById('clearBoardBtn');
 
 const connectionStatusBadge = document.getElementById('connectionStatusBadge');
 const connectionStatusText = document.getElementById('connectionStatusText');
@@ -39,6 +40,10 @@ const serverPopover = document.getElementById('serverPopover');
 const renderUrlForm = document.getElementById('renderUrlForm');
 const renderUrlInput = document.getElementById('renderUrlInput');
 const serverUrlHint = document.getElementById('serverUrlHint');
+const roomForm = document.getElementById('roomForm');
+const roomCodeInput = document.getElementById('roomCodeInput');
+const copyRoomLinkBtn = document.getElementById('copyRoomLinkBtn');
+const roomStatusHint = document.getElementById('roomStatusHint');
 
 // 2. Constants & Notebook State
 const PAGE_DIMENSIONS = {
@@ -377,6 +382,7 @@ function deletePage() {
     pages[0].strokes = [];
     replayPageStrokes(0);
     updatePageControls();
+    emitSocketEvent('clear', { pageId: pages[0].id });
     return;
   }
 
@@ -511,6 +517,34 @@ function saveNotesToJson() {
   URL.revokeObjectURL(url);
 }
 
+function sanitizePagesPayload(rawPages) {
+  return rawPages.map((page) => ({
+    id: typeof page?.id === 'string' && page.id ? page.id : generatePageId(),
+    orientation: page?.orientation === 'landscape' ? 'landscape' : 'portrait',
+    strokes: Array.isArray(page?.strokes)
+      ? page.strokes
+          .filter(
+            (s) =>
+              s &&
+              typeof s.x0 === 'number' &&
+              typeof s.y0 === 'number' &&
+              typeof s.x1 === 'number' &&
+              typeof s.y1 === 'number' &&
+              typeof s.size === 'number'
+          )
+          .map((s) => ({
+            x0: s.x0,
+            y0: s.y0,
+            x1: s.x1,
+            y1: s.y1,
+            color: typeof s.color === 'string' ? s.color : '#1e293b',
+            size: s.size,
+            isEraser: Boolean(s.isEraser)
+          }))
+      : []
+  }));
+}
+
 function handleOpenFile(event) {
   const file = event.target.files && event.target.files[0];
   if (!file) return;
@@ -530,29 +564,7 @@ function handleOpenFile(event) {
         throw new Error('Invalid notebook format');
       }
 
-      pages = data.pages.map((page) => ({
-        id: typeof page.id === 'string' && page.id ? page.id : generatePageId(),
-        orientation: page.orientation === 'landscape' ? 'landscape' : 'portrait',
-        strokes: page.strokes
-          .filter(
-            (s) =>
-              s &&
-              typeof s.x0 === 'number' &&
-              typeof s.y0 === 'number' &&
-              typeof s.x1 === 'number' &&
-              typeof s.y1 === 'number' &&
-              typeof s.size === 'number'
-          )
-          .map((s) => ({
-            x0: s.x0,
-            y0: s.y0,
-            x1: s.x1,
-            y1: s.y1,
-            color: typeof s.color === 'string' ? s.color : '#1e293b',
-            size: s.size,
-            isEraser: Boolean(s.isEraser)
-          }))
-      }));
+      pages = sanitizePagesPayload(data.pages);
 
       const targetIndex = Number.isInteger(data.currentPageIndex) ? data.currentPageIndex : 0;
       currentPageIndex = Math.max(0, Math.min(targetIndex, pages.length - 1));
@@ -728,12 +740,31 @@ function clearCurrentPage() {
 
   page.strokes = [];
   entry.ctx.clearRect(0, 0, entry.canvas.width, entry.canvas.height);
-  // NOTE: In Phase 6, we will emit a 'clear' event for the current page to the server here.
+  emitSocketEvent('clear', { pageId: page.id });
 }
 
-// 8b. Phase 3: WebSocket Connection & Environment Switching
+function resetNotebookToBlankPage() {
+  pages = [createPage('portrait', 'page-1')];
+  currentPageIndex = 0;
+  isDrawing = false;
+  activePointerId = null;
+  renderAllPages();
+}
+
+function clearAllPages() {
+  const hasContent = pages.length > 1 || pages.some((p) => p.strokes.length > 0);
+  if (hasContent && !confirm('Clear all pages for everyone in this room?')) {
+    return;
+  }
+
+  resetNotebookToBlankPage();
+  emitSocketEvent('clear', { all: true });
+}
+
+// 8b. Phase 3–6: WebSocket Connection, Rooms & Environment Switching
 const LOCAL_SERVER_URL = 'http://localhost:3000';
 const DEFAULT_RENDER_URL = ''; // Set your live Render URL here or configure it via the toolbar gear button.
+const DEFAULT_ROOM_ID = 'main';
 const STORAGE_KEYS = {
   serverTarget: 'whiteboard.serverTarget',
   renderUrl: 'whiteboard.renderUrl'
@@ -742,7 +773,46 @@ const STORAGE_KEYS = {
 let socket = null;
 let serverTarget = 'local';
 let renderServerUrl = DEFAULT_RENDER_URL;
+let currentRoomId = DEFAULT_ROOM_ID;
 let connectedClientsCount = 0;
+
+function sanitizeRoomId(rawRoom) {
+  if (typeof rawRoom !== 'string') return DEFAULT_ROOM_ID;
+  const cleaned = rawRoom.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 32);
+  return cleaned || DEFAULT_ROOM_ID;
+}
+
+function readInitialRoomFromUrl() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    return sanitizeRoomId(params.get('room'));
+  } catch {
+    return DEFAULT_ROOM_ID;
+  }
+}
+
+function syncRoomUrlParam(roomId) {
+  try {
+    const url = new URL(window.location.href);
+    if (roomId === DEFAULT_ROOM_ID) {
+      url.searchParams.delete('room');
+    } else {
+      url.searchParams.set('room', roomId);
+    }
+    window.history.replaceState({}, '', url.toString());
+  } catch {
+    // Ignore history API restrictions on restricted contexts.
+  }
+}
+
+function updateRoomUi() {
+  if (roomCodeInput) {
+    roomCodeInput.value = currentRoomId;
+  }
+  if (roomStatusHint) {
+    roomStatusHint.textContent = `Active room: ${currentRoomId}`;
+  }
+}
 
 function readStorage(key, fallback = '') {
   try {
@@ -796,7 +866,7 @@ function renderConnectedStatus(endpointUrl, socketId) {
   setConnectionUiState(
     'connected',
     `Live${countSuffix}`,
-    `Connected to ${endpointUrl} | Socket ID: ${socketId}${clientsInfo}`
+    `Connected to ${endpointUrl} | Room: ${currentRoomId} | Socket ID: ${socketId}${clientsInfo}`
   );
 }
 
@@ -806,9 +876,12 @@ function setServerPopoverOpen(isOpen) {
   serverPopover.hidden = !isOpen;
   serverSettingsBtn.setAttribute('aria-expanded', String(isOpen));
 
-  if (isOpen && renderUrlInput) {
-    renderUrlInput.value = renderServerUrl;
-    renderUrlInput.focus();
+  if (isOpen) {
+    updateRoomUi();
+    if (renderUrlInput) {
+      renderUrlInput.value = renderServerUrl;
+      renderUrlInput.focus();
+    }
   }
 }
 
@@ -945,6 +1018,36 @@ function applyRemoteDrawSegment(segment) {
   });
 }
 
+function applyRemoteClear(data) {
+  if (!data || typeof data !== 'object') return;
+
+  if (data.all === true) {
+    resetNotebookToBlankPage();
+    return;
+  }
+
+  if (typeof data.pageId !== 'string' || !data.pageId) return;
+  const targetIndex = pages.findIndex((p) => p.id === data.pageId);
+  if (targetIndex === -1) return;
+
+  const page = pages[targetIndex];
+  const entry = pageCanvases[targetIndex];
+  if (!page || !entry) return;
+
+  page.strokes = [];
+  entry.ctx.clearRect(0, 0, entry.canvas.width, entry.canvas.height);
+}
+
+function applyBoardSync(payload) {
+  if (!payload || !Array.isArray(payload.pages) || payload.pages.length === 0) return;
+
+  pages = sanitizePagesPayload(payload.pages);
+  currentPageIndex = 0;
+  isDrawing = false;
+  activePointerId = null;
+  renderAllPages();
+}
+
 function connectToServer(target = serverTarget) {
   serverTarget = target === 'render' ? 'render' : 'local';
   writeStorage(STORAGE_KEYS.serverTarget, serverTarget);
@@ -976,6 +1079,7 @@ function connectToServer(target = serverTarget) {
 
   // Use WebSocket first with polling fallback and 20s timeout for Render free-tier cold starts.
   socket = io(endpointUrl, {
+    query: { room: currentRoomId },
     transports: ['websocket', 'polling'],
     reconnection: true,
     reconnectionAttempts: 5,
@@ -998,6 +1102,11 @@ function connectToServer(target = serverTarget) {
       connectedClientsCount = payload.connectedClients;
       renderConnectedStatus(endpointUrl, activeSocket.id);
     }
+  });
+
+  activeSocket.on('board:sync', (payload) => {
+    if (socket !== activeSocket) return;
+    applyBoardSync(payload);
   });
 
   activeSocket.on('server:clients', (payload) => {
@@ -1027,6 +1136,12 @@ function connectToServer(target = serverTarget) {
   activeSocket.on('page:orientation', (data) => {
     if (socket !== activeSocket) return;
     applyRemotePageOrientation(data);
+  });
+
+  // Phase 6: Receive global clear events (single page or full board)
+  activeSocket.on('clear', (data) => {
+    if (socket !== activeSocket) return;
+    applyRemoteClear(data);
   });
 
   activeSocket.io.on('reconnect_attempt', (attempt) => {
@@ -1073,10 +1188,15 @@ function connectToServer(target = serverTarget) {
 }
 
 function initWebSocketConnection() {
+  currentRoomId = readInitialRoomFromUrl();
+  updateRoomUi();
+
   const savedRenderUrl = normalizeServerUrl(readStorage(STORAGE_KEYS.renderUrl, DEFAULT_RENDER_URL));
   renderServerUrl = savedRenderUrl || normalizeServerUrl(DEFAULT_RENDER_URL);
 
-  const savedTarget = readStorage(STORAGE_KEYS.serverTarget, 'local');
+  const isLocalHost = ['localhost', '127.0.0.1', ''].includes(window.location.hostname);
+  const fallbackTarget = !isLocalHost && renderServerUrl ? 'render' : 'local';
+  const savedTarget = readStorage(STORAGE_KEYS.serverTarget, fallbackTarget);
   serverTarget = savedTarget === 'render' ? 'render' : 'local';
 
   if (serverTargetSelect) {
@@ -1187,6 +1307,43 @@ if (exportPdfBtn) {
 }
 if (clearBtn) {
   clearBtn.addEventListener('click', clearCurrentPage);
+}
+if (clearBoardBtn) {
+  clearBoardBtn.addEventListener('click', clearAllPages);
+}
+
+if (roomForm) {
+  roomForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const nextRoom = sanitizeRoomId(roomCodeInput ? roomCodeInput.value : '');
+    currentRoomId = nextRoom;
+    syncRoomUrlParam(currentRoomId);
+    updateRoomUi();
+    setServerPopoverOpen(false);
+    connectToServer(serverTarget);
+  });
+}
+
+if (copyRoomLinkBtn) {
+  copyRoomLinkBtn.addEventListener('click', async () => {
+    const shareUrl = new URL(window.location.href);
+    if (currentRoomId === DEFAULT_ROOM_ID) {
+      shareUrl.searchParams.delete('room');
+    } else {
+      shareUrl.searchParams.set('room', currentRoomId);
+    }
+
+    try {
+      await navigator.clipboard.writeText(shareUrl.toString());
+      if (roomStatusHint) {
+        roomStatusHint.textContent = `Copied invite link for room "${currentRoomId}"`;
+      }
+    } catch {
+      if (roomStatusHint) {
+        roomStatusHint.textContent = `Share URL: ${shareUrl.toString()}`;
+      }
+    }
+  });
 }
 
 if (serverTargetSelect) {

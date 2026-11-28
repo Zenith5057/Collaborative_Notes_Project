@@ -42,8 +42,140 @@ const io = new Server(httpServer, {
   }
 });
 
-// Phase 4: Payload validation helpers (also prevents invalid data from being broadcast in Phase 5)
+// Phase 4–6: Payload validation & in-memory room state helpers
 const VALID_ORIENTATIONS = new Set(['portrait', 'landscape']);
+const MAX_ROOMS = 10;
+const MAX_STROKES_PER_ROOM = 100000;
+const roomBoards = new Map(); // roomId -> { pages: [{ id, orientation, strokes }], totalStrokes }
+
+function sanitizeRoomId(rawRoom) {
+  if (typeof rawRoom !== 'string') return 'main';
+  const cleaned = rawRoom.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 32);
+  return cleaned || 'main';
+}
+
+function getRoomClientCount(roomId) {
+  return io.sockets.adapter.rooms.get(roomId)?.size || 0;
+}
+
+function createInitialRoomBoard() {
+  return {
+    pages: [{ id: 'page-1', orientation: 'portrait', strokes: [] }],
+    totalStrokes: 0
+  };
+}
+
+function evictOldestRoomIfNeeded() {
+  while (roomBoards.size >= MAX_ROOMS) {
+    let victimKey = null;
+    for (const key of roomBoards.keys()) {
+      if (getRoomClientCount(key) === 0) {
+        victimKey = key;
+        break;
+      }
+    }
+    if (!victimKey) {
+      victimKey = roomBoards.keys().next().value;
+    }
+    if (!victimKey) break;
+    roomBoards.delete(victimKey);
+    console.log(`[Socket.io] Evicted room=${victimKey} (maxRooms=${MAX_ROOMS})`);
+  }
+}
+
+function getOrCreateRoomBoard(roomId) {
+  if (roomBoards.has(roomId)) {
+    const existing = roomBoards.get(roomId);
+    // Refresh insertion order for LRU eviction.
+    roomBoards.delete(roomId);
+    roomBoards.set(roomId, existing);
+    return existing;
+  }
+
+  evictOldestRoomIfNeeded();
+  const created = createInitialRoomBoard();
+  roomBoards.set(roomId, created);
+  return created;
+}
+
+function recordRoomDrawSegment(roomId, segment) {
+  const board = getOrCreateRoomBoard(roomId);
+  let page = board.pages.find((p) => p.id === segment.pageId);
+  if (!page) {
+    page = { id: segment.pageId, orientation: 'portrait', strokes: [] };
+    board.pages.push(page);
+  }
+
+  if (board.totalStrokes >= MAX_STROKES_PER_ROOM) {
+    const oldestNonEmptyPage = board.pages.find((p) => p.strokes.length > 0);
+    if (oldestNonEmptyPage) {
+      oldestNonEmptyPage.strokes.shift();
+      board.totalStrokes = Math.max(0, board.totalStrokes - 1);
+    }
+  }
+
+  page.strokes.push({
+    x0: segment.x0,
+    y0: segment.y0,
+    x1: segment.x1,
+    y1: segment.y1,
+    color: segment.color,
+    size: segment.size,
+    isEraser: segment.isEraser
+  });
+  board.totalStrokes += 1;
+}
+
+function recordRoomPageAdd(roomId, data) {
+  const board = getOrCreateRoomBoard(roomId);
+  if (board.pages.some((p) => p.id === data.pageId)) return;
+
+  const insertIndex = Number.isInteger(data.index)
+    ? Math.min(Math.max(data.index, 0), board.pages.length)
+    : board.pages.length;
+
+  board.pages.splice(insertIndex, 0, {
+    id: data.pageId,
+    orientation: data.orientation,
+    strokes: []
+  });
+}
+
+function recordRoomPageDelete(roomId, data) {
+  const board = getOrCreateRoomBoard(roomId);
+  const idx = board.pages.findIndex((p) => p.id === data.pageId);
+  if (idx === -1) return;
+
+  if (board.pages.length <= 1) {
+    board.totalStrokes = Math.max(0, board.totalStrokes - board.pages[0].strokes.length);
+    board.pages[0].strokes = [];
+    return;
+  }
+
+  const [removed] = board.pages.splice(idx, 1);
+  board.totalStrokes = Math.max(0, board.totalStrokes - removed.strokes.length);
+}
+
+function recordRoomPageOrientation(roomId, data) {
+  const board = getOrCreateRoomBoard(roomId);
+  const page = board.pages.find((p) => p.id === data.pageId);
+  if (!page) return;
+  page.orientation = data.orientation;
+}
+
+function recordRoomClear(roomId, data) {
+  const board = getOrCreateRoomBoard(roomId);
+  if (data.all) {
+    board.pages = [{ id: 'page-1', orientation: 'portrait', strokes: [] }];
+    board.totalStrokes = 0;
+    return;
+  }
+
+  const page = board.pages.find((p) => p.id === data.pageId);
+  if (!page) return;
+  board.totalStrokes = Math.max(0, board.totalStrokes - page.strokes.length);
+  page.strokes = [];
+}
 
 function isFiniteNumber(value) {
   return typeof value === 'number' && Number.isFinite(value);
@@ -106,26 +238,50 @@ function validatePageDelete(payload) {
   return { pageId: payload.pageId };
 }
 
-// Phase 3 & 4: Persistent WebSocket lifecycle, validation, and telemetry logging
+function validateClearPayload(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  if (payload.all === true) {
+    return { all: true };
+  }
+  if (isNonEmptyString(payload.pageId)) {
+    return { pageId: payload.pageId };
+  }
+  return null;
+}
+
+// Phase 3–6: Persistent WebSocket lifecycle, room isolation, validation, and broadcasting
 io.on('connection', (socket) => {
   const clientOrigin = socket.handshake.headers.origin || 'direct/unknown';
   const transport = socket.conn.transport.name;
+  const roomId = sanitizeRoomId(socket.handshake.query?.room);
+
+  socket.join(roomId);
+  const roomBoard = getOrCreateRoomBoard(roomId);
+  const roomCount = getRoomClientCount(roomId);
 
   console.log(
-    `[Socket.io] Connected: ${socket.id} | origin=${clientOrigin} | transport=${transport} | active=${io.engine.clientsCount}`
+    `[Socket.io] Connected: ${socket.id} | room=${roomId} | origin=${clientOrigin} | transport=${transport} | roomActive=${roomCount} | totalActive=${io.engine.clientsCount}`
   );
 
-  // Confirm connection to the newly joined client and share current active count
+  // Confirm connection to the newly joined client and share current room client count
   socket.emit('server:welcome', {
     socketId: socket.id,
-    phase: 5,
-    connectedClients: io.engine.clientsCount,
+    phase: 6,
+    roomId,
+    connectedClients: roomCount,
     timestamp: new Date().toISOString()
   });
 
-  // Keep all connected clients updated on active connection count
-  io.emit('server:clients', {
-    count: io.engine.clientsCount
+  // Sync existing room pages & strokes to late joiners / room switchers
+  socket.emit('board:sync', {
+    roomId,
+    pages: roomBoard.pages
+  });
+
+  // Keep all clients in this room updated on active connection count
+  io.to(roomId).emit('server:clients', {
+    roomId,
+    count: roomCount
   });
 
   // Log transport upgrades (e.g. HTTP long-polling -> WebSocket)
@@ -133,7 +289,7 @@ io.on('connection', (socket) => {
     console.log(`[Socket.io] Transport upgraded for ${socket.id}: ${newTransport.name}`);
   });
 
-  // Phase 4 & 5: Receive, validate, and broadcast drawing segments to all other clients
+  // Phase 4 & 5: Receive, validate, cache, and broadcast drawing segments within the room
   socket.on('draw:segment', (payload) => {
     const segment = validateDrawSegment(payload);
     if (!segment) {
@@ -141,15 +297,11 @@ io.on('connection', (socket) => {
       return;
     }
 
-    socket.broadcast.emit('draw:segment', segment);
-    console.log(
-      `[Socket.io] draw:segment from ${socket.id} | page=${segment.pageId} ` +
-      `(${segment.x0.toFixed(1)},${segment.y0.toFixed(1)})->(${segment.x1.toFixed(1)},${segment.y1.toFixed(1)}) ` +
-      `size=${segment.size} color=${segment.color} eraser=${segment.isEraser}`
-    );
+    recordRoomDrawSegment(roomId, segment);
+    socket.to(roomId).emit('draw:segment', segment);
   });
 
-  // Phase 4 & 5: Receive, validate, and broadcast multi-page lifecycle events
+  // Phase 4 & 5: Receive, validate, cache, and broadcast multi-page lifecycle events within the room
   socket.on('page:add', (payload) => {
     const data = validatePageAdd(payload);
     if (!data) {
@@ -157,9 +309,10 @@ io.on('connection', (socket) => {
       return;
     }
 
-    socket.broadcast.emit('page:add', data);
+    recordRoomPageAdd(roomId, data);
+    socket.to(roomId).emit('page:add', data);
     console.log(
-      `[Socket.io] page:add from ${socket.id} | page=${data.pageId} orientation=${data.orientation}` +
+      `[Socket.io] page:add from ${socket.id} (room=${roomId}) | page=${data.pageId} orientation=${data.orientation}` +
       (data.index !== undefined ? ` index=${data.index}` : '')
     );
   });
@@ -171,8 +324,9 @@ io.on('connection', (socket) => {
       return;
     }
 
-    socket.broadcast.emit('page:delete', data);
-    console.log(`[Socket.io] page:delete from ${socket.id} | page=${data.pageId}`);
+    recordRoomPageDelete(roomId, data);
+    socket.to(roomId).emit('page:delete', data);
+    console.log(`[Socket.io] page:delete from ${socket.id} (room=${roomId}) | page=${data.pageId}`);
   });
 
   socket.on('page:orientation', (payload) => {
@@ -182,18 +336,37 @@ io.on('connection', (socket) => {
       return;
     }
 
-    socket.broadcast.emit('page:orientation', data);
+    recordRoomPageOrientation(roomId, data);
+    socket.to(roomId).emit('page:orientation', data);
     console.log(
-      `[Socket.io] page:orientation from ${socket.id} | page=${data.pageId} orientation=${data.orientation}`
+      `[Socket.io] page:orientation from ${socket.id} (room=${roomId}) | page=${data.pageId} orientation=${data.orientation}`
+    );
+  });
+
+  // Phase 6: Global clear (single page or entire board) cached and broadcast within the room
+  socket.on('clear', (payload) => {
+    const data = validateClearPayload(payload);
+    if (!data) {
+      console.warn(`[Socket.io] Ignored invalid clear from ${socket.id}`);
+      return;
+    }
+
+    recordRoomClear(roomId, data);
+    socket.to(roomId).emit('clear', data);
+    console.log(
+      `[Socket.io] clear from ${socket.id} (room=${roomId}) | ` +
+      (data.all ? 'all=true' : `page=${data.pageId}`)
     );
   });
 
   socket.on('disconnect', (reason) => {
+    const remainingInRoom = getRoomClientCount(roomId);
     console.log(
-      `[Socket.io] Disconnected: ${socket.id} | reason=${reason} | active=${io.engine.clientsCount}`
+      `[Socket.io] Disconnected: ${socket.id} | room=${roomId} | reason=${reason} | roomActive=${remainingInRoom} | totalActive=${io.engine.clientsCount}`
     );
-    io.emit('server:clients', {
-      count: io.engine.clientsCount
+    io.to(roomId).emit('server:clients', {
+      roomId,
+      count: remainingInRoom
     });
   });
 });
@@ -203,7 +376,7 @@ app.get('/', (req, res) => {
   res.json({
     status: 'ok',
     service: 'collaborative-whiteboard-server',
-    phase: 5,
+    phase: 6,
     websocket: 'socket.io',
     connectedClients: io.engine.clientsCount,
     timestamp: new Date().toISOString()
