@@ -1,6 +1,6 @@
 /**
- * Real-Time Collaborative Whiteboard - Phase 3: WebSockets & Endpoint Switching
- * Focus: HTML5 Canvas, Continuous Multi-Page Notebook, and Persistent Socket.io Connection.
+ * Real-Time Collaborative Whiteboard - Phase 5: Broadcasting & Remote Rendering
+ * Focus: HTML5 Canvas, Continuous Multi-Page Notebook, Socket.io Emission & Remote Sync.
  */
 
 // 1. DOM Elements
@@ -55,15 +55,16 @@ function generatePageId() {
   return `page-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function createPage(orientation = 'portrait') {
+function createPage(orientation = 'portrait', id = null) {
   return {
-    id: generatePageId(),
+    id: typeof id === 'string' && id ? id : generatePageId(),
     orientation: orientation === 'landscape' ? 'landscape' : 'portrait',
     strokes: []
   };
 }
 
-let pages = [createPage('portrait')];
+// Use a deterministic ID for the initial page so independent tabs start aligned on Page 1.
+let pages = [createPage('portrait', 'page-1')];
 let pageCanvases = []; // Array of { sheet, canvas, ctx, footer }
 let currentPageIndex = 0;
 let paperStyle = paperStyleSelect && VALID_PAPER_STYLES.includes(paperStyleSelect.value)
@@ -146,8 +147,16 @@ function recordAndDrawSegment(pageIndex, x0, y0, x1, y1, color, size, isEraser) 
     isEraser
   });
 
-  // NOTE: In Phase 4, we will emit this segment + page context to Socket.io here:
-  // emitDrawingSegment({ pageId: page.id, x0, y0, x1, y1, color, size, isEraser });
+  emitSocketEvent('draw:segment', {
+    pageId: page.id,
+    x0,
+    y0,
+    x1,
+    y1,
+    color,
+    size,
+    isEraser: Boolean(isEraser)
+  });
 }
 
 // 5. Tool & Visual Indicator Helpers
@@ -263,11 +272,58 @@ function replayPageStrokes(index) {
   }
 }
 
-function attachCanvasPointerListeners(pageCanvas, pageIndex) {
-  pageCanvas.addEventListener('pointerdown', (e) => startDrawing(e, pageIndex, pageCanvas));
-  pageCanvas.addEventListener('pointermove', (e) => draw(e, pageIndex, pageCanvas));
+function attachCanvasPointerListeners(pageCanvas) {
+  const getPageIndex = () => Number(pageCanvas.dataset.pageIndex);
+  pageCanvas.addEventListener('pointerdown', (e) => startDrawing(e, getPageIndex(), pageCanvas));
+  pageCanvas.addEventListener('pointermove', (e) => draw(e, getPageIndex(), pageCanvas));
   pageCanvas.addEventListener('pointerup', (e) => stopDrawing(e, pageCanvas));
   pageCanvas.addEventListener('pointercancel', (e) => stopDrawing(e, pageCanvas));
+}
+
+function createPageDomEntry(page, index) {
+  const sheet = document.createElement('div');
+  sheet.className = 'page-sheet';
+  if (index === currentPageIndex) {
+    sheet.classList.add('active-page');
+  }
+  sheet.dataset.pageIndex = String(index);
+
+  const pageCanvas = document.createElement('canvas');
+  const dims = PAGE_DIMENSIONS[page.orientation] || PAGE_DIMENSIONS.portrait;
+  pageCanvas.width = dims.width;
+  pageCanvas.height = dims.height;
+  pageCanvas.className = `page-canvas paper-${paperStyle}`;
+  if (currentTool === 'eraser') {
+    pageCanvas.classList.add('eraser-cursor');
+  }
+  pageCanvas.dataset.pageIndex = String(index);
+
+  const pageCtx = pageCanvas.getContext('2d');
+
+  const footer = document.createElement('div');
+  footer.className = 'page-footer';
+  footer.textContent = `Page ${index + 1}`;
+
+  sheet.appendChild(pageCanvas);
+  sheet.appendChild(footer);
+
+  attachCanvasPointerListeners(pageCanvas);
+
+  return {
+    sheet,
+    canvas: pageCanvas,
+    ctx: pageCtx,
+    footer
+  };
+}
+
+function syncPageDomIndices() {
+  pageCanvases.forEach((entry, index) => {
+    entry.sheet.dataset.pageIndex = String(index);
+    entry.canvas.dataset.pageIndex = String(index);
+    entry.sheet.classList.toggle('active-page', index === currentPageIndex);
+    entry.footer.textContent = `Page ${index + 1}`;
+  });
 }
 
 function renderAllPages() {
@@ -277,41 +333,9 @@ function renderAllPages() {
   pageCanvases = [];
 
   pages.forEach((page, index) => {
-    const sheet = document.createElement('div');
-    sheet.className = 'page-sheet';
-    if (index === currentPageIndex) {
-      sheet.classList.add('active-page');
-    }
-    sheet.dataset.pageIndex = String(index);
-
-    const pageCanvas = document.createElement('canvas');
-    const dims = PAGE_DIMENSIONS[page.orientation] || PAGE_DIMENSIONS.portrait;
-    pageCanvas.width = dims.width;
-    pageCanvas.height = dims.height;
-    pageCanvas.className = `page-canvas paper-${paperStyle}`;
-    if (currentTool === 'eraser') {
-      pageCanvas.classList.add('eraser-cursor');
-    }
-    pageCanvas.dataset.pageIndex = String(index);
-
-    const pageCtx = pageCanvas.getContext('2d');
-
-    const footer = document.createElement('div');
-    footer.className = 'page-footer';
-    footer.textContent = `Page ${index + 1}`;
-
-    sheet.appendChild(pageCanvas);
-    sheet.appendChild(footer);
-    pagesStack.appendChild(sheet);
-
-    pageCanvases.push({
-      sheet,
-      canvas: pageCanvas,
-      ctx: pageCtx,
-      footer
-    });
-
-    attachCanvasPointerListeners(pageCanvas, index);
+    const entry = createPageDomEntry(page, index);
+    pagesStack.appendChild(entry.sheet);
+    pageCanvases.push(entry);
     replayPageStrokes(index);
   });
 
@@ -339,7 +363,11 @@ function addPage() {
   const newPage = createPage(currentOrientation);
   pages.push(newPage);
   currentPageIndex = pages.length - 1;
-  // NOTE: In Phase 4/5, emit 'page:add' with newPage metadata to Socket.io here.
+  emitSocketEvent('page:add', {
+    pageId: newPage.id,
+    orientation: newPage.orientation,
+    index: currentPageIndex
+  });
   renderAllPages();
   scrollToPage(currentPageIndex, true);
 }
@@ -352,9 +380,14 @@ function deletePage() {
     return;
   }
 
+  const deletedPage = pages[currentPageIndex];
   pages.splice(currentPageIndex, 1);
   currentPageIndex = Math.min(currentPageIndex, pages.length - 1);
-  // NOTE: In Phase 4/5, emit 'page:delete' with deleted page ID to Socket.io here.
+  if (deletedPage) {
+    emitSocketEvent('page:delete', {
+      pageId: deletedPage.id
+    });
+  }
   renderAllPages();
   scrollToPage(currentPageIndex, false);
 }
@@ -364,7 +397,10 @@ function toggleOrientation() {
   if (!currentPage) return;
 
   currentPage.orientation = currentPage.orientation === 'portrait' ? 'landscape' : 'portrait';
-  // NOTE: In Phase 4/5, emit 'page:orientation' to Socket.io here.
+  emitSocketEvent('page:orientation', {
+    pageId: currentPage.id,
+    orientation: currentPage.orientation
+  });
   replayPageStrokes(currentPageIndex);
   updatePageControls();
 }
@@ -784,6 +820,131 @@ function disconnectActiveSocket() {
   connectedClientsCount = 0;
 }
 
+function emitSocketEvent(eventName, payload) {
+  if (!socket || !socket.connected) return false;
+  socket.emit(eventName, payload);
+  return true;
+}
+
+// Phase 5: Apply incoming remote strokes and page updates without re-emitting
+function applyRemotePageAdd(data) {
+  if (!data || typeof data.pageId !== 'string' || !data.pageId) return;
+  if (pages.some((p) => p.id === data.pageId)) return;
+
+  const insertIndex = Number.isInteger(data.index)
+    ? Math.min(Math.max(data.index, 0), pages.length)
+    : pages.length;
+
+  const newPage = createPage(data.orientation, data.pageId);
+  pages.splice(insertIndex, 0, newPage);
+
+  if (pagesStack) {
+    const entry = createPageDomEntry(newPage, insertIndex);
+    const referenceSheet = pageCanvases[insertIndex]?.sheet || null;
+    pagesStack.insertBefore(entry.sheet, referenceSheet);
+    pageCanvases.splice(insertIndex, 0, entry);
+  }
+
+  if (insertIndex <= currentPageIndex) {
+    currentPageIndex += 1;
+  }
+  if (isDrawing && insertIndex <= drawingPageIndex) {
+    drawingPageIndex += 1;
+  }
+
+  syncPageDomIndices();
+  updatePageControls();
+}
+
+function applyRemotePageDelete(data) {
+  if (!data || typeof data.pageId !== 'string' || !data.pageId) return;
+  const targetIndex = pages.findIndex((p) => p.id === data.pageId);
+  if (targetIndex === -1) return;
+
+  if (pages.length <= 1) {
+    pages[0].strokes = [];
+    replayPageStrokes(0);
+    updatePageControls();
+    return;
+  }
+
+  const removedEntry = pageCanvases[targetIndex];
+  if (removedEntry?.sheet) {
+    removedEntry.sheet.remove();
+  }
+
+  pages.splice(targetIndex, 1);
+  pageCanvases.splice(targetIndex, 1);
+
+  if (targetIndex < currentPageIndex) {
+    currentPageIndex -= 1;
+  } else {
+    currentPageIndex = Math.min(currentPageIndex, pages.length - 1);
+  }
+
+  if (isDrawing) {
+    if (targetIndex === drawingPageIndex) {
+      isDrawing = false;
+      activePointerId = null;
+    } else if (targetIndex < drawingPageIndex) {
+      drawingPageIndex -= 1;
+    }
+  }
+
+  syncPageDomIndices();
+  updatePageControls();
+}
+
+function applyRemotePageOrientation(data) {
+  if (!data || typeof data.pageId !== 'string' || !data.pageId) return;
+  const targetIndex = pages.findIndex((p) => p.id === data.pageId);
+  if (targetIndex === -1) return;
+
+  pages[targetIndex].orientation = data.orientation === 'landscape' ? 'landscape' : 'portrait';
+  replayPageStrokes(targetIndex);
+  updatePageControls();
+}
+
+function applyRemoteDrawSegment(segment) {
+  if (
+    !segment ||
+    typeof segment.pageId !== 'string' ||
+    !segment.pageId ||
+    typeof segment.x0 !== 'number' ||
+    typeof segment.y0 !== 'number' ||
+    typeof segment.x1 !== 'number' ||
+    typeof segment.y1 !== 'number' ||
+    typeof segment.size !== 'number'
+  ) {
+    return;
+  }
+
+  let pageIndex = pages.findIndex((p) => p.id === segment.pageId);
+  if (pageIndex === -1) {
+    applyRemotePageAdd({ pageId: segment.pageId, orientation: 'portrait' });
+    pageIndex = pages.findIndex((p) => p.id === segment.pageId);
+  }
+
+  const page = pages[pageIndex];
+  const entry = pageCanvases[pageIndex];
+  if (!page || !entry) return;
+
+  const color = typeof segment.color === 'string' ? segment.color : '#1e293b';
+  const isEraser = Boolean(segment.isEraser);
+
+  drawLine(segment.x0, segment.y0, segment.x1, segment.y1, color, segment.size, isEraser, entry.ctx);
+
+  page.strokes.push({
+    x0: segment.x0,
+    y0: segment.y0,
+    x1: segment.x1,
+    y1: segment.y1,
+    color,
+    size: segment.size,
+    isEraser
+  });
+}
+
 function connectToServer(target = serverTarget) {
   serverTarget = target === 'render' ? 'render' : 'local';
   writeStorage(STORAGE_KEYS.serverTarget, serverTarget);
@@ -845,6 +1006,27 @@ function connectToServer(target = serverTarget) {
       connectedClientsCount = payload.count;
       renderConnectedStatus(endpointUrl, activeSocket.id);
     }
+  });
+
+  // Phase 5: Receive broadcast stroke & page events from other connected clients
+  activeSocket.on('draw:segment', (segment) => {
+    if (socket !== activeSocket) return;
+    applyRemoteDrawSegment(segment);
+  });
+
+  activeSocket.on('page:add', (data) => {
+    if (socket !== activeSocket) return;
+    applyRemotePageAdd(data);
+  });
+
+  activeSocket.on('page:delete', (data) => {
+    if (socket !== activeSocket) return;
+    applyRemotePageDelete(data);
+  });
+
+  activeSocket.on('page:orientation', (data) => {
+    if (socket !== activeSocket) return;
+    applyRemotePageOrientation(data);
   });
 
   activeSocket.io.on('reconnect_attempt', (attempt) => {
