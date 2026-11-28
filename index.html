@@ -28,6 +28,14 @@
           </button>
         </div>
 
+        <button type="button" id="undoBtn" class="ghost-btn undo-btn" title="Undo Last Local Stroke (Ctrl+Z)" aria-label="Undo Last Local Stroke" disabled>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 14 4 9l5-5"></path>
+            <path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"></path>
+          </svg>
+          <span class="btn-text">Undo</span>
+        </button>
+
         <div class="toolbar-divider" aria-hidden="true"></div>
 
         <!-- Colors -->
@@ -210,6 +218,7 @@
     <main class="canvas-container" id="pagesViewport">
       <div id="pagesStack" class="pages-stack"></div>
     </main>
+    <div id="eraserCursorRing" class="eraser-cursor-ring" aria-hidden="true" hidden></div>
   </div>
 
   <script src="https://cdn.socket.io/4.8.4/socket.io.min.js" crossorigin="anonymous"></script>

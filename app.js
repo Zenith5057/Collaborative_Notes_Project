@@ -9,6 +9,8 @@ const pagesStack = document.getElementById('pagesStack');
 
 const penToolBtn = document.getElementById('penToolBtn');
 const eraserToolBtn = document.getElementById('eraserToolBtn');
+const undoBtn = document.getElementById('undoBtn');
+const eraserCursorRing = document.getElementById('eraserCursorRing');
 
 const colorPicker = document.getElementById('colorPicker');
 const colorButtons = document.querySelectorAll('.color-btn');
@@ -52,12 +54,23 @@ const PAGE_DIMENSIONS = {
 };
 
 const VALID_PAPER_STYLES = ['blank', 'dots', 'ruled'];
+const DEFAULT_PEN_SIZE = 4;
+const DEFAULT_ERASER_SIZE = 20;
+const MAX_UNDO_HISTORY = 100;
 
-function generatePageId() {
+function generateUniqueId(prefix) {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
   }
-  return `page-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function generatePageId() {
+  return generateUniqueId('page');
+}
+
+function generateStrokeId() {
+  return generateUniqueId('stroke');
 }
 
 function createPage(orientation = 'portrait', id = null) {
@@ -78,13 +91,23 @@ let paperStyle = paperStyleSelect && VALID_PAPER_STYLES.includes(paperStyleSelec
 
 let currentTool = 'pen'; // 'pen' | 'eraser'
 let currentColor = colorPicker ? colorPicker.value : '#1e293b';
-let currentSize = brushSizeSlider ? parseInt(brushSizeSlider.value, 10) : 4;
+const toolSizes = {
+  pen: brushSizeSlider ? parseInt(brushSizeSlider.value, 10) : DEFAULT_PEN_SIZE,
+  eraser: DEFAULT_ERASER_SIZE
+};
+let currentSize = toolSizes.pen;
 
 let isDrawing = false;
 let drawingPageIndex = 0;
 let activePointerId = null;
+let activeStrokeId = null;
 let lastX = 0;
 let lastY = 0;
+
+// Per-machine local undo stack: stores only strokes created on this client.
+let undoStack = [];
+let hoveredEraserCanvas = null;
+let lastEraserClientPos = null;
 
 let scrollRafId = null;
 let ignoreScrollUntil = 0;
@@ -135,7 +158,7 @@ function drawLine(x0, y0, x1, y1, color, size, isEraser = false, targetCtx = nul
 }
 
 // Draws locally on the specified page and records the segment.
-function recordAndDrawSegment(pageIndex, x0, y0, x1, y1, color, size, isEraser) {
+function recordAndDrawSegment(pageIndex, x0, y0, x1, y1, color, size, isEraser, strokeId = null) {
   const page = pages[pageIndex];
   const entry = pageCanvases[pageIndex];
   if (!page || !entry) return;
@@ -143,6 +166,7 @@ function recordAndDrawSegment(pageIndex, x0, y0, x1, y1, color, size, isEraser) 
   drawLine(x0, y0, x1, y1, color, size, isEraser, entry.ctx);
 
   page.strokes.push({
+    ...(strokeId ? { strokeId } : {}),
     x0,
     y0,
     x1,
@@ -154,6 +178,7 @@ function recordAndDrawSegment(pageIndex, x0, y0, x1, y1, color, size, isEraser) 
 
   emitSocketEvent('draw:segment', {
     pageId: page.id,
+    ...(strokeId ? { strokeId } : {}),
     x0,
     y0,
     x1,
@@ -165,6 +190,82 @@ function recordAndDrawSegment(pageIndex, x0, y0, x1, y1, color, size, isEraser) 
 }
 
 // 5. Tool & Visual Indicator Helpers
+function updateUndoButton() {
+  if (undoBtn) {
+    undoBtn.disabled = undoStack.length === 0;
+  }
+}
+
+function pruneUndoStackForPage(pageId) {
+  if (!pageId) return;
+  undoStack = undoStack.filter((entry) => entry.pageId !== pageId);
+  updateUndoButton();
+}
+
+function clearUndoStack() {
+  undoStack = [];
+  updateUndoButton();
+}
+
+function removeStrokeSegments(pageId, strokeId) {
+  if (!pageId || !strokeId) return;
+  const pageIndex = pages.findIndex((p) => p.id === pageId);
+  if (pageIndex === -1) return;
+
+  const page = pages[pageIndex];
+  const prevLength = page.strokes.length;
+  page.strokes = page.strokes.filter((s) => s.strokeId !== strokeId);
+  if (page.strokes.length !== prevLength) {
+    replayPageStrokes(pageIndex);
+  }
+}
+
+function undoLastLocalAction() {
+  if (isDrawing || undoStack.length === 0) return;
+
+  const lastAction = undoStack.pop();
+  updateUndoButton();
+  if (!lastAction) return;
+
+  removeStrokeSegments(lastAction.pageId, lastAction.strokeId);
+  emitSocketEvent('draw:undo', {
+    pageId: lastAction.pageId,
+    strokeId: lastAction.strokeId
+  });
+}
+
+function hideEraserCursorRing() {
+  hoveredEraserCanvas = null;
+  lastEraserClientPos = null;
+  if (eraserCursorRing) {
+    eraserCursorRing.hidden = true;
+  }
+}
+
+function updateEraserCursorRing(event, pageCanvas) {
+  if (!eraserCursorRing) return;
+  if (currentTool !== 'eraser' || !pageCanvas) {
+    hideEraserCursorRing();
+    return;
+  }
+
+  hoveredEraserCanvas = pageCanvas;
+  if (event && typeof event.clientX === 'number' && typeof event.clientY === 'number') {
+    lastEraserClientPos = { x: event.clientX, y: event.clientY };
+  }
+  if (!lastEraserClientPos) return;
+
+  const rect = pageCanvas.getBoundingClientRect();
+  const scale = rect.width > 0 ? rect.width / pageCanvas.width : 1;
+  const diameter = Math.max(4, currentSize * scale);
+
+  eraserCursorRing.style.width = `${diameter}px`;
+  eraserCursorRing.style.height = `${diameter}px`;
+  eraserCursorRing.style.left = `${lastEraserClientPos.x}px`;
+  eraserCursorRing.style.top = `${lastEraserClientPos.y}px`;
+  eraserCursorRing.hidden = false;
+}
+
 function updateBrushPreview() {
   if (brushSizeLabel) {
     brushSizeLabel.textContent = `${currentSize}px`;
@@ -174,10 +275,18 @@ function updateBrushPreview() {
     sizePreviewDot.style.height = `${currentSize}px`;
     sizePreviewDot.style.backgroundColor = currentTool === 'eraser' ? '#94a3b8' : currentColor;
   }
+  if (currentTool === 'eraser' && hoveredEraserCanvas && lastEraserClientPos) {
+    updateEraserCursorRing(null, hoveredEraserCanvas);
+  }
 }
 
 function setTool(tool) {
   currentTool = tool === 'eraser' ? 'eraser' : 'pen';
+  currentSize = toolSizes[currentTool];
+
+  if (brushSizeSlider) {
+    brushSizeSlider.value = String(currentSize);
+  }
 
   if (penToolBtn) {
     penToolBtn.classList.toggle('active', currentTool === 'pen');
@@ -191,6 +300,10 @@ function setTool(tool) {
   pageCanvases.forEach(({ canvas }) => {
     canvas.classList.toggle('eraser-cursor', currentTool === 'eraser');
   });
+
+  if (currentTool !== 'eraser') {
+    hideEraserCursorRing();
+  }
 
   updateBrushPreview();
 }
@@ -279,8 +392,23 @@ function replayPageStrokes(index) {
 
 function attachCanvasPointerListeners(pageCanvas) {
   const getPageIndex = () => Number(pageCanvas.dataset.pageIndex);
+  pageCanvas.addEventListener('pointerenter', (e) => {
+    if (currentTool === 'eraser' && e.pointerType !== 'touch') {
+      updateEraserCursorRing(e, pageCanvas);
+    }
+  });
+  pageCanvas.addEventListener('pointermove', (e) => {
+    if (currentTool === 'eraser' && (e.pointerType !== 'touch' || isDrawing)) {
+      updateEraserCursorRing(e, pageCanvas);
+    }
+    draw(e, getPageIndex(), pageCanvas);
+  });
+  pageCanvas.addEventListener('pointerleave', () => {
+    if (!isDrawing) {
+      hideEraserCursorRing();
+    }
+  });
   pageCanvas.addEventListener('pointerdown', (e) => startDrawing(e, getPageIndex(), pageCanvas));
-  pageCanvas.addEventListener('pointermove', (e) => draw(e, getPageIndex(), pageCanvas));
   pageCanvas.addEventListener('pointerup', (e) => stopDrawing(e, pageCanvas));
   pageCanvas.addEventListener('pointercancel', (e) => stopDrawing(e, pageCanvas));
 }
@@ -380,6 +508,7 @@ function addPage() {
 function deletePage() {
   if (pages.length <= 1) {
     pages[0].strokes = [];
+    pruneUndoStackForPage(pages[0].id);
     replayPageStrokes(0);
     updatePageControls();
     emitSocketEvent('clear', { pageId: pages[0].id });
@@ -390,6 +519,7 @@ function deletePage() {
   pages.splice(currentPageIndex, 1);
   currentPageIndex = Math.min(currentPageIndex, pages.length - 1);
   if (deletedPage) {
+    pruneUndoStackForPage(deletedPage.id);
     emitSocketEvent('page:delete', {
       pageId: deletedPage.id
     });
@@ -451,6 +581,7 @@ function startDrawing(e, pageIndex, pageCanvas) {
   isDrawing = true;
   drawingPageIndex = pageIndex;
   activePointerId = e.pointerId;
+  activeStrokeId = generateStrokeId();
 
   try {
     pageCanvas.setPointerCapture(e.pointerId);
@@ -458,12 +589,25 @@ function startDrawing(e, pageIndex, pageCanvas) {
     // Ignore if pointer capture is unsupported or pointer is no longer active
   }
 
+  if (currentTool === 'eraser') {
+    updateEraserCursorRing(e, pageCanvas);
+  }
+
   const { x, y } = getCanvasCoordinates(e, pageCanvas);
   lastX = x;
   lastY = y;
 
+  const page = pages[drawingPageIndex];
   const isEraser = currentTool === 'eraser';
-  recordAndDrawSegment(drawingPageIndex, lastX, lastY, x, y, currentColor, currentSize, isEraser);
+  recordAndDrawSegment(drawingPageIndex, lastX, lastY, x, y, currentColor, currentSize, isEraser, activeStrokeId);
+
+  if (page) {
+    undoStack.push({ pageId: page.id, strokeId: activeStrokeId });
+    if (undoStack.length > MAX_UNDO_HISTORY) {
+      undoStack.shift();
+    }
+    updateUndoButton();
+  }
 }
 
 function draw(e, pageIndex, pageCanvas) {
@@ -472,7 +616,7 @@ function draw(e, pageIndex, pageCanvas) {
   const { x, y } = getCanvasCoordinates(e, pageCanvas);
   const isEraser = currentTool === 'eraser';
 
-  recordAndDrawSegment(drawingPageIndex, lastX, lastY, x, y, currentColor, currentSize, isEraser);
+  recordAndDrawSegment(drawingPageIndex, lastX, lastY, x, y, currentColor, currentSize, isEraser, activeStrokeId);
 
   lastX = x;
   lastY = y;
@@ -483,6 +627,7 @@ function stopDrawing(e, pageCanvas) {
   if (e && activePointerId !== null && e.pointerId !== activePointerId) return;
 
   isDrawing = false;
+  activeStrokeId = null;
 
   if (e && e.pointerId !== undefined && pageCanvas) {
     try {
@@ -492,6 +637,10 @@ function stopDrawing(e, pageCanvas) {
     } catch (_) {
       // Ignore release errors if capture was already dropped
     }
+  }
+
+  if (e && e.pointerType === 'touch') {
+    hideEraserCursorRing();
   }
 
   activePointerId = null;
@@ -533,6 +682,7 @@ function sanitizePagesPayload(rawPages) {
               typeof s.size === 'number'
           )
           .map((s) => ({
+            ...(typeof s.strokeId === 'string' && s.strokeId ? { strokeId: s.strokeId } : {}),
             x0: s.x0,
             y0: s.y0,
             x1: s.x1,
@@ -576,6 +726,8 @@ function handleOpenFile(event) {
 
       isDrawing = false;
       activePointerId = null;
+      activeStrokeId = null;
+      clearUndoStack();
       renderAllPages();
       scrollToPage(currentPageIndex, false);
     } catch (_) {
@@ -739,6 +891,7 @@ function clearCurrentPage() {
   if (!page || !entry) return;
 
   page.strokes = [];
+  pruneUndoStackForPage(page.id);
   entry.ctx.clearRect(0, 0, entry.canvas.width, entry.canvas.height);
   emitSocketEvent('clear', { pageId: page.id });
 }
@@ -748,6 +901,8 @@ function resetNotebookToBlankPage() {
   currentPageIndex = 0;
   isDrawing = false;
   activePointerId = null;
+  activeStrokeId = null;
+  clearUndoStack();
   renderAllPages();
 }
 
@@ -936,11 +1091,13 @@ function applyRemotePageDelete(data) {
 
   if (pages.length <= 1) {
     pages[0].strokes = [];
+    pruneUndoStackForPage(pages[0].id);
     replayPageStrokes(0);
     updatePageControls();
     return;
   }
 
+  pruneUndoStackForPage(data.pageId);
   const removedEntry = pageCanvases[targetIndex];
   if (removedEntry?.sheet) {
     removedEntry.sheet.remove();
@@ -1008,6 +1165,7 @@ function applyRemoteDrawSegment(segment) {
   drawLine(segment.x0, segment.y0, segment.x1, segment.y1, color, segment.size, isEraser, entry.ctx);
 
   page.strokes.push({
+    ...(typeof segment.strokeId === 'string' && segment.strokeId ? { strokeId: segment.strokeId } : {}),
     x0: segment.x0,
     y0: segment.y0,
     x1: segment.x1,
@@ -1016,6 +1174,11 @@ function applyRemoteDrawSegment(segment) {
     size: segment.size,
     isEraser
   });
+}
+
+function applyRemoteDrawUndo(data) {
+  if (!data || typeof data.pageId !== 'string' || typeof data.strokeId !== 'string') return;
+  removeStrokeSegments(data.pageId, data.strokeId);
 }
 
 function applyRemoteClear(data) {
@@ -1035,6 +1198,7 @@ function applyRemoteClear(data) {
   if (!page || !entry) return;
 
   page.strokes = [];
+  pruneUndoStackForPage(data.pageId);
   entry.ctx.clearRect(0, 0, entry.canvas.width, entry.canvas.height);
 }
 
@@ -1045,6 +1209,8 @@ function applyBoardSync(payload) {
   currentPageIndex = 0;
   isDrawing = false;
   activePointerId = null;
+  activeStrokeId = null;
+  clearUndoStack();
   renderAllPages();
 }
 
@@ -1121,6 +1287,11 @@ function connectToServer(target = serverTarget) {
   activeSocket.on('draw:segment', (segment) => {
     if (socket !== activeSocket) return;
     applyRemoteDrawSegment(segment);
+  });
+
+  activeSocket.on('draw:undo', (data) => {
+    if (socket !== activeSocket) return;
+    applyRemoteDrawUndo(data);
   });
 
   activeSocket.on('page:add', (data) => {
@@ -1211,7 +1382,12 @@ function initWebSocketConnection() {
 
 // 9. Event Listeners
 if (pagesViewport) {
-  pagesViewport.addEventListener('scroll', handleViewportScroll, { passive: true });
+  pagesViewport.addEventListener('scroll', () => {
+    if (!isDrawing) {
+      hideEraserCursorRing();
+    }
+    handleViewportScroll();
+  }, { passive: true });
   pagesViewport.addEventListener('scrollend', () => {
     ignoreScrollUntil = 0;
   });
@@ -1222,6 +1398,9 @@ if (penToolBtn) {
 }
 if (eraserToolBtn) {
   eraserToolBtn.addEventListener('click', () => setTool('eraser'));
+}
+if (undoBtn) {
+  undoBtn.addEventListener('click', undoLastLocalAction);
 }
 
 if (colorPicker) {
@@ -1258,6 +1437,7 @@ colorButtons.forEach((btn) => {
 if (brushSizeSlider) {
   brushSizeSlider.addEventListener('input', (e) => {
     currentSize = parseInt(e.target.value, 10);
+    toolSizes[currentTool] = currentSize;
     updateBrushPreview();
   });
 }
@@ -1401,6 +1581,14 @@ document.addEventListener('click', (e) => {
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && serverPopover && !serverPopover.hidden) {
     setServerPopoverOpen(false);
+    return;
+  }
+
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z') {
+    const tagName = document.activeElement?.tagName;
+    if (tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT') return;
+    e.preventDefault();
+    undoLastLocalAction();
   }
 });
 
@@ -1410,4 +1598,5 @@ setTool('pen');
 applyPaperStyle(paperStyle);
 syncColorButtons(currentColor);
 updateBrushPreview();
+updateUndoButton();
 initWebSocketConnection();

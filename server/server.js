@@ -115,6 +115,7 @@ function recordRoomDrawSegment(roomId, segment) {
   }
 
   page.strokes.push({
+    ...(segment.strokeId ? { strokeId: segment.strokeId } : {}),
     x0: segment.x0,
     y0: segment.y0,
     x1: segment.x1,
@@ -124,6 +125,19 @@ function recordRoomDrawSegment(roomId, segment) {
     isEraser: segment.isEraser
   });
   board.totalStrokes += 1;
+}
+
+function recordRoomDrawUndo(roomId, data) {
+  const board = getOrCreateRoomBoard(roomId);
+  const page = board.pages.find((p) => p.id === data.pageId);
+  if (!page) return;
+
+  const prevCount = page.strokes.length;
+  page.strokes = page.strokes.filter((s) => s.strokeId !== data.strokeId);
+  const removedCount = prevCount - page.strokes.length;
+  if (removedCount > 0) {
+    board.totalStrokes = Math.max(0, board.totalStrokes - removedCount);
+  }
 }
 
 function recordRoomPageAdd(roomId, data) {
@@ -187,7 +201,7 @@ function isNonEmptyString(value, maxLen = 128) {
 
 function validateDrawSegment(payload) {
   if (!payload || typeof payload !== 'object') return null;
-  const { pageId, x0, y0, x1, y1, color, size, isEraser } = payload;
+  const { pageId, strokeId, x0, y0, x1, y1, color, size, isEraser } = payload;
 
   if (
     !isNonEmptyString(pageId) ||
@@ -205,6 +219,7 @@ function validateDrawSegment(payload) {
 
   return {
     pageId,
+    ...(isNonEmptyString(strokeId) ? { strokeId } : {}),
     x0,
     y0,
     x1,
@@ -213,6 +228,15 @@ function validateDrawSegment(payload) {
     size,
     isEraser: Boolean(isEraser)
   };
+}
+
+function validateDrawUndo(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  const { pageId, strokeId } = payload;
+  if (!isNonEmptyString(pageId) || !isNonEmptyString(strokeId)) {
+    return null;
+  }
+  return { pageId, strokeId };
 }
 
 function validatePageOrientationPayload(payload) {
@@ -299,6 +323,18 @@ io.on('connection', (socket) => {
 
     recordRoomDrawSegment(roomId, segment);
     socket.to(roomId).emit('draw:segment', segment);
+  });
+
+  // Per-machine local undo broadcast: removes only the specified strokeId on other clients
+  socket.on('draw:undo', (payload) => {
+    const data = validateDrawUndo(payload);
+    if (!data) {
+      console.warn(`[Socket.io] Ignored invalid draw:undo from ${socket.id}`);
+      return;
+    }
+
+    recordRoomDrawUndo(roomId, data);
+    socket.to(roomId).emit('draw:undo', data);
   });
 
   // Phase 4 & 5: Receive, validate, cache, and broadcast multi-page lifecycle events within the room

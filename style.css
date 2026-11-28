@@ -551,7 +551,22 @@ button:disabled {
 }
 
 .page-canvas.eraser-cursor {
-  cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20' viewBox='0 0 20 20'%3E%3Ccircle cx='10' cy='10' r='7' fill='rgba(255,255,255,0.8)' stroke='%23475569' stroke-width='1.5'/%3E%3C/svg%3E") 10 10, cell;
+  cursor: none;
+}
+
+.eraser-cursor-ring {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(15, 23, 42, 0.75);
+  background-color: rgba(255, 255, 255, 0.28);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.85);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 50;
 }
 
 /* Paper Templates (CSS-only so destination-out erasing preserves the pattern) */
