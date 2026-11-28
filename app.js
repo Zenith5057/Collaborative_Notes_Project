@@ -763,7 +763,7 @@ function clearAllPages() {
 
 // 8b. Phase 3–6: WebSocket Connection, Rooms & Environment Switching
 const LOCAL_SERVER_URL = 'http://localhost:3000';
-const DEFAULT_RENDER_URL = ''; // Set your live Render URL here or configure it via the toolbar gear button.
+const DEFAULT_RENDER_URL = 'https://collaborative-notes-board.onrender.com';
 const DEFAULT_ROOM_ID = 'main';
 const STORAGE_KEYS = {
   serverTarget: 'whiteboard.serverTarget',
