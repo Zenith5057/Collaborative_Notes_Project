@@ -20,7 +20,7 @@ A lightweight, browser-based **Real-Time Collaborative Whiteboard** (Noteful-sty
 
 ```text
 ├── index.html          # Notebook UI & toolbar
-├── style.css           # Floating pill toolbar, responsive sheets, paper patterns
+├── style.css           # Responsive sheets, paper patterns
 ├── app.js              # Canvas engine, PDF/JSON export, Socket.io client & rooms
 ├── system.md           # Phased blueprint and progress log
 └── server/
