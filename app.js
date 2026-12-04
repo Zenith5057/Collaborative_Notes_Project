@@ -114,6 +114,8 @@ let ignoreScrollUntil = 0;
 
 // 3. Coordinate Helper
 // Converts screen/client coordinates to the target canvas internal coordinate grid.
+// Because CSS scales the sheet responsively, rect.width/height often differ from canvas.width/height;
+// multiplying by (internal / rendered) keeps all clients drawing in the exact same logical space.
 function getCanvasCoordinates(event, targetCanvas) {
   const rect = targetCanvas.getBoundingClientRect();
   const scaleX = targetCanvas.width / rect.width;
@@ -366,6 +368,8 @@ function replayPageStrokes(index) {
   const entry = pageCanvases[index];
   if (!page || !entry) return;
 
+  // Vector replay: resizing canvas.width/height resets the bitmap and context state,
+  // so we redraw every recorded stroke in order to preserve ink losslessly.
   const dims = PAGE_DIMENSIONS[page.orientation] || PAGE_DIMENSIONS.portrait;
   if (entry.canvas.width !== dims.width) {
     entry.canvas.width = dims.width;
@@ -422,6 +426,8 @@ function createPageDomEntry(page, index) {
   sheet.dataset.pageIndex = String(index);
 
   const pageCanvas = document.createElement('canvas');
+  // Vector replay: resizing canvas.width/height resets the bitmap and context state,
+  // so we redraw every recorded stroke in order to preserve ink losslessly.
   const dims = PAGE_DIMENSIONS[page.orientation] || PAGE_DIMENSIONS.portrait;
   pageCanvas.width = dims.width;
   pageCanvas.height = dims.height;
@@ -542,11 +548,13 @@ function toggleOrientation() {
 }
 
 function handleViewportScroll() {
+  // Throttle scroll work to at most once per animation frame (~60fps) to avoid layout thrashing.
   if (scrollRafId !== null) return;
 
   scrollRafId = requestAnimationFrame(() => {
     scrollRafId = null;
 
+    // Skip scroll-spy updates while actively drawing or during programmatic smooth-scroll animations.
     if (isDrawing || performance.now() < ignoreScrollUntil) return;
     if (!pagesViewport || pageCanvases.length === 0) return;
 
@@ -583,6 +591,7 @@ function startDrawing(e, pageIndex, pageCanvas) {
   activePointerId = e.pointerId;
   activeStrokeId = generateStrokeId();
 
+  // Lock this pointer to the canvas so fast drags outside the sheet edge still fire pointerup.
   try {
     pageCanvas.setPointerCapture(e.pointerId);
   } catch (_) {
@@ -779,7 +788,7 @@ function exportAllPagesAsPdf() {
 
   const encoder = new TextEncoder();
   const chunks = [];
-  let byteLength = 0;
+  let byteLength = 0; // Running byte cursor used to record exact xref offsets for each PDF object.
 
   function pushBytes(bytes) {
     chunks.push(bytes);
@@ -790,7 +799,8 @@ function exportAllPagesAsPdf() {
     pushBytes(encoder.encode(str));
   }
 
-  // Render each page with white background + paper pattern + ink into JPEG bytes
+  // Render each page with white background + paper pattern + ink into JPEG bytes.
+  // PDF uses points (72 pt/in) while HTML5 canvas uses CSS pixels (96 px/in), hence the 72/96 = 0.75 scale.
   const renderedPages = pageCanvases.map(({ canvas: pageCanvas }) => {
     const pxW = pageCanvas.width;
     const pxH = pageCanvas.height;
@@ -810,20 +820,21 @@ function exportAllPagesAsPdf() {
     return { pxW, pxH, ptW, ptH, jpegBytes };
   });
 
-  // PDF 1.4 Header + binary comment marker
+  // PDF 1.4 Header + 4-byte high-bit binary comment marker (signals binary content to transfer tools).
   pushAscii('%PDF-1.4\n');
   pushBytes(new Uint8Array([0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a]));
 
+  // Object ID layout: 1 = Catalog, 2 = Pages tree, then 3 consecutive objects per page (Page, Content, Image).
   const pageCount = renderedPages.length;
   const totalObjects = 3 + pageCount * 3;
   const offsets = new Array(totalObjects);
   const kidRefs = renderedPages.map((_, i) => `${3 + i * 3} 0 R`).join(' ');
 
-  // Object 1: Catalog
+  // Object 1: Catalog (root entry point of the PDF object graph)
   offsets[1] = byteLength;
   pushAscii('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
 
-  // Object 2: Pages Tree
+  // Object 2: Pages Tree (lists every page object ID in order)
   offsets[2] = byteLength;
   pushAscii(`2 0 obj\n<< /Type /Pages /Kids [${kidRefs}] /Count ${pageCount} >>\nendobj\n`);
 
@@ -841,6 +852,7 @@ function exportAllPagesAsPdf() {
       `endobj\n`
     );
 
+    // PDF content stream: save graphics state (q), scale unit square to page points (cm), draw /Im0 (Do), restore (Q).
     const contentStream = `q\n${p.ptW} 0 0 ${p.ptH} 0 0 cm\n/Im0 Do\nQ\n`;
     const contentBytes = encoder.encode(contentStream);
     offsets[contentObjId] = byteLength;
@@ -848,6 +860,7 @@ function exportAllPagesAsPdf() {
     pushBytes(contentBytes);
     pushAscii('endstream\nendobj\n');
 
+    // Embed raw JPEG bytes directly using /DCTDecode so no external compression library is needed.
     offsets[imageObjId] = byteLength;
     pushAscii(
       `${imageObjId} 0 obj\n` +
@@ -859,7 +872,7 @@ function exportAllPagesAsPdf() {
     pushAscii('\nendstream\nendobj\n');
   });
 
-  // Cross-reference table
+  // Cross-reference table: fixed-width 20-byte entries enabling O(1) random access to any object.
   const xrefOffset = byteLength;
   pushAscii(`xref\n0 ${totalObjects}\n`);
   pushAscii('0000000000 65535 f \n');
@@ -1073,6 +1086,7 @@ function applyRemotePageAdd(data) {
     pageCanvases.splice(insertIndex, 0, entry);
   }
 
+  // Shift local page indices if a collaborator inserts a page at or before our current position.
   if (insertIndex <= currentPageIndex) {
     currentPageIndex += 1;
   }
@@ -1253,6 +1267,7 @@ function connectToServer(target = serverTarget) {
     timeout: 20000
   });
 
+  // Capture this specific socket instance so late events from a replaced/disconnected socket are ignored.
   const activeSocket = socket;
 
   activeSocket.on('connect', () => {
